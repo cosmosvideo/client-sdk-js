@@ -1769,3 +1769,65 @@ describe('RTCEngine.waitForPCReconnected', () => {
     expect(pcManager.ensurePCTransportConnection).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('RTCEngine: moves to another path', () => {
+  const resuming = (offersHeld = { offersHeld: false }) => {
+    const engine = new RTCEngine(roomOptionDefaults);
+    const calls: string[] = [];
+    let release!: () => void;
+    const transports = new Promise<void>((resolve) => (release = resolve));
+    const publisher = Object.assign(offersHeld, {
+      waitForAnswer: async () => void calls.push('waitForAnswer'),
+    });
+    Object.assign(engine as any, {
+      _isClosed: false,
+      url: 'ws://localhost',
+      token: 'token',
+      pcManager: {
+        publisher,
+        currentState: PCTransportState.CONNECTED,
+        getIceSessions: async () => ({}),
+        updateConfiguration: () => {},
+        triggerIceRestart: async () => void calls.push('iceRestart'),
+      },
+      client: {
+        currentState: SignalConnectionState.CONNECTED,
+        reconnect: async (...args: unknown[]) => void calls.push(`reconnect ${args[4]}`),
+        setReconnected: () => calls.push('queue'),
+      },
+      setupSignalClientCallbacks: () => {},
+      waitForPCReconnected: () => transports,
+    });
+    engine.on(EngineEvent.Resuming, (planned) => calls.push(`resuming ${planned}`));
+    return { engine: engine as any, calls, release, publisher };
+  };
+
+  it('sends the queued requests before the ICE restart and holds offers until it', async () => {
+    const { engine, calls, release, publisher } = resuming();
+    release();
+    await engine.resumeConnection(new AbortController().signal);
+    expect(calls).toEqual(['resuming false', 'reconnect false', 'queue', 'iceRestart']);
+    expect(publisher.offersHeld).toBe(true); // the restart releases them, it is a mock here
+  });
+
+  it('makes one more move that was requested during a move', async () => {
+    vi.useFakeTimers();
+    try {
+      const { engine, calls, release } = resuming();
+      engine.plannedMove = true;
+      const first = engine.attemptReconnect();
+      await vi.advanceTimersByTimeAsync(0);
+      engine.plannedMove = true; // the next command
+      engine.handleDisconnect('leave-reconnect');
+      await vi.advanceTimersByTimeAsync(0);
+      const once = ['resuming true', 'reconnect true', 'queue', 'waitForAnswer', 'iceRestart'];
+      expect(calls).toEqual(once);
+      release();
+      await first;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toEqual([...once, ...once]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

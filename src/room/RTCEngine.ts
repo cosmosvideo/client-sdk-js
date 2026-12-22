@@ -257,6 +257,9 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
   private reconnectAttempts: number = 0;
 
+  /** MESH: the server asked for a planned move of this client, which starts without a wait */
+  private plannedMove: boolean = false;
+
   private reconnectStart: number = 0;
 
   private clientConfiguration?: ClientConfiguration;
@@ -1132,6 +1135,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
           this.handleDisconnect(leaveReconnect);
           break;
         case LeaveRequest_Action.RESUME:
+          this.plannedMove = leave.reason === DisconnectReason.MIGRATION;
           // reconnect immediately instead of waiting for next attempt
           this.handleDisconnect(leaveReconnect);
         default:
@@ -1188,8 +1192,12 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       return rtcConfig;
     }
 
+    const forceRelay =
+      serverResponse.clientConfiguration?.forceRelay === ClientConfigSetting.ENABLED;
+
     // update ICE servers before creating PeerConnection
-    if (serverResponse.iceServers && !rtcConfig.iceServers) {
+    // MESH: "relay only" names the servers to go through, so its list wins over the list of the app
+    if (serverResponse.iceServers && (forceRelay || !rtcConfig.iceServers)) {
       const rtcIceServers: RTCIceServer[] = [];
       serverResponse.iceServers.forEach((iceServer) => {
         const rtcIceServer: RTCIceServer = {
@@ -1204,10 +1212,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       rtcConfig.iceServers = rtcIceServers;
     }
 
-    if (
-      serverResponse.clientConfiguration &&
-      serverResponse.clientConfiguration.forceRelay === ClientConfigSetting.ENABLED
-    ) {
+    if (forceRelay) {
       rtcConfig.iceTransportPolicy = 'relay';
     }
 
@@ -1605,6 +1610,11 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       }
     }
 
+    if (this.plannedMove && this.reconnectAttempts === 0) {
+      // MESH: the wait spreads out clients that lost their server together; a move is one client
+      delay = 0;
+    }
+
     this.log.debug(`reconnecting in ${delay}ms`);
 
     this.clearReconnectTimeout();
@@ -1716,6 +1726,8 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     // finally block dispatches — for both the resume and full-reconnect paths.
     const fullReconnect = this.fullReconnectOnNext;
     this.fullReconnectOnNext = false;
+    const planned = this.plannedMove && !fullReconnect;
+    this.plannedMove = false;
 
     let succeeded = false;
     const abortController = new AbortController();
@@ -1725,7 +1737,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       if (fullReconnect) {
         await this.restartConnection(abortController.signal);
       } else {
-        await this.resumeConnection(abortController.signal, reason);
+        await this.resumeConnection(abortController.signal, reason, planned);
       }
       if (abortController.signal.aborted) {
         this.log.info('reconnect attempt cancelled, not marking it as succeeded');
@@ -1778,6 +1790,9 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       if (succeeded && this.fullReconnectOnNext && !this._isClosed) {
         this.log.debug('full reconnect requested during in-progress attempt, dispatching');
         this.handleDisconnect('reconnect');
+      } else if (succeeded && this.plannedMove && !this._isClosed) {
+        this.log.debug('one more move requested during in-progress attempt, dispatching'); // MESH
+        this.handleDisconnect(leaveReconnect);
       }
     }
   }
@@ -1895,6 +1910,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
   private async resumeConnection(
     abortSignal: AbortSignal,
     reason?: ReconnectReason,
+    planned: boolean = false,
   ): Promise<void> {
     if (!this.url || !this.token) {
       // permanent failure, don't attempt reconnection
@@ -1906,7 +1922,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     }
 
     this.log.info(`resuming signal connection, attempt ${this.reconnectAttempts}`);
-    this.emit(EngineEvent.Resuming);
+    this.emit(EngineEvent.Resuming, planned);
     // before the signal reconnects: the subscriber restart offer can follow its response at once
     const sessionsBeforeRestart = await this.pcManager.getIceSessions();
     if (abortSignal.aborted) {
@@ -1914,10 +1930,11 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       this.log.info('resume cancelled after the ICE session snapshot');
       return;
     }
+    this.pcManager.publisher.offersHeld = true; // MESH
     let res: ReconnectResponse | undefined;
     try {
       this.setupSignalClientCallbacks();
-      res = await this.client.reconnect(this.url, this.token, this.participantSid, reason);
+      res = await this.client.reconnect(this.url, this.token, this.participantSid, reason, planned);
     } catch (error) {
       let message = '';
       if (error instanceof Error) {
@@ -1932,7 +1949,13 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       }
       throw new SignalReconnectError(message);
     }
+    if (planned) {
+      this.clearReconnectTimeout(); // MESH: events of the room do not wait for the transports
+    }
     this.emit(EngineEvent.SignalResumed);
+    // MESH: before the ICE restart. Its offer has the tracks published meanwhile, and the server has to
+    // know them first. A mute does not wait for the transports either.
+    this.client.setReconnected();
 
     if (res) {
       const rtcConfig = this.makeRTCConfiguration(res);
@@ -1949,6 +1972,9 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       throw new Error('simulated failure');
     }
 
+    if (planned) {
+      await this.pcManager.publisher.waitForAnswer(1000); // MESH: of an offer sent just before
+    }
     await this.pcManager.triggerIceRestart();
 
     await this.waitForPCReconnected(sessionsBeforeRestart);
@@ -1957,8 +1983,6 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     if (this.client.currentState !== SignalConnectionState.CONNECTED) {
       throw new SignalReconnectError('Signal connection got severed during reconnect');
     }
-
-    this.client.setReconnected();
 
     // recreate publish datachannel if it's id is null
     // (for safari https://bugs.webkit.org/show_bug.cgi?id=184688)
@@ -2564,7 +2588,8 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 export type EngineEventCallbacks = {
   connected: (joinResp: JoinResponse) => void;
   disconnected: (reason?: DisconnectReason) => void;
-  resuming: () => void;
+  /** `planned`: MESH, the server moves the client to another path, media goes on meanwhile */
+  resuming: (planned: boolean) => void;
   resumed: () => void;
   restarting: () => void;
   restarted: () => void;

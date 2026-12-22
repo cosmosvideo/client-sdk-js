@@ -356,6 +356,12 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
 
   renegotiate: boolean = false;
 
+  /**
+   * MESH: while signalling is away an offer would be lost, and the connection would wait for its answer.
+   * Offers wait for the ICE restart, which carries what they would have carried.
+   */
+  offersHeld: boolean = false;
+
   trackBitrates: TrackBitrateInfo[] = [];
 
   /**
@@ -645,6 +651,14 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     return true;
   }
 
+  /** MESH: waits until an offer that is under way has its answer, at most `timeout` ms */
+  async waitForAnswer(timeout: number) {
+    const deadline = Date.now() + timeout;
+    while (this._pc?.signalingState === 'have-local-offer' && Date.now() < deadline) {
+      await sleep(20);
+    }
+  }
+
   // debounced negotiate interface
   negotiate = debounce(async (onError?: (e: Error) => void) => {
     this.emit(PCEvents.NegotiationStarted);
@@ -759,6 +773,10 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
       if (options?.iceRestart) {
         this.iceLog.debug('restarting ICE');
         this.restartingIce = true;
+        this.offersHeld = false;
+      } else if (this.offersHeld) {
+        this.renegotiate = true;
+        return;
       }
 
       if (

@@ -620,7 +620,7 @@ describe('SignalClient.connect', () => {
 
         expect(joinRequest.clientInfo?.sdk).toBe(ClientInfo_SDK.UNITY_WEB);
         expect(joinRequest.clientInfo?.version).toBe('2.0.1');
-        expect(joinRequest.clientInfo?.otherSdks).toBe(`js:${version}`);
+        expect(joinRequest.clientInfo?.otherSdks).toBe(`js:${version},cosmos-move:1`);
       });
     });
   });

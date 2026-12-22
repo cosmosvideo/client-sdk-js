@@ -169,6 +169,9 @@ function lifecycleToConnectionState(lifecycle: SignalLifecycleState): SignalConn
 /** specifies how much time (in ms) we allow for the ws to close its connection gracefully before continuing */
 const MAX_WS_CLOSE_TIME = 250;
 
+/** MESH: how long (in ms) the previous ws stays after a planned move */
+const PREVIOUS_WS_TIME = 2_000;
+
 /**
  * How long (in ms) to wait for the first message after the WebSocket upgrade.
  */
@@ -415,6 +418,8 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
     token: string,
     sid?: string,
     reason?: ReconnectReason,
+    /** MESH: the server asked for it and still uses the present transport, so nothing on it may be lost */
+    planned: boolean = false,
   ): Promise<ReconnectResponse | undefined> {
     if (!this.options) {
       this.log.warn('attempted to reconnect without signal options being set, ignoring');
@@ -444,6 +449,9 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
         },
         undefined,
         this.useV0SignalPath,
+        undefined,
+        [],
+        planned,
       )) as ReconnectResponse | undefined;
       return res;
     } catch (e) {
@@ -465,6 +473,7 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
     useV0Path: boolean = false,
     publisherOffer?: SessionDescription,
     addTrackRequests: AddTrackRequest[] = [],
+    planned: boolean = false,
   ): Promise<JoinResponse | ReconnectResponse | undefined> {
     const unlock = await this.connectionLock.lock();
 
@@ -552,7 +561,10 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
           redactedUrl.searchParams.set('access_token', '<redacted>');
         }
 
-        if (this.ws) {
+        // MESH: on a planned move the previous transport works until the new one does. What was sent on
+        // it arrives, and its reading loop goes on: answers that are on their way arrive too.
+        const previous = planned ? this.ws : undefined;
+        if (this.ws && !previous) {
           const startClose = performance.now();
           await this.teardownTransport('replaced by a new connection attempt');
           this.log.debug(`closed previous ws connection in ${performance.now() - startClose}ms`);
@@ -748,6 +760,13 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
           reject(e);
         } finally {
           cleanupAbortHandlers();
+          if (previous) {
+            // MESH: the server closes it when it takes over the new one, this is for the case it does not
+            setTimeout(
+              () => previous.close({ closeCode: 1000, reason: 'moved' }),
+              PREVIOUS_WS_TIME,
+            );
+          }
         }
       } finally {
         unlock();

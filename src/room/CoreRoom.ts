@@ -559,12 +559,14 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       })
       .on(EngineEvent.ActiveSpeakersUpdate, this.handleActiveSpeakersUpdate)
       .on(EngineEvent.DataPacketReceived, this.handleDataPacket)
-      .on(EngineEvent.Resuming, () => {
+      .on(EngineEvent.Resuming, (planned) => {
         this.clearConnectionReconcile();
         this.isResuming = true;
         this.log.debug('Resuming signal connection');
         // During connect(), the room stays `Connecting` and connect() reports the outcome.
+        // MESH: a planned move interrupts nothing, the app does not hear of it unless it fails.
         if (
+          !planned &&
           !this.connectFuture &&
           this.setAndEmitConnectionState(ConnectionState.SignalReconnecting)
         ) {
@@ -589,6 +591,9 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       .on(EngineEvent.SignalResumed, () => {
         if (this.state === ConnectionState.Reconnecting || this.isResuming) {
           this.sendSyncState();
+        }
+        if (this.state === ConnectionState.Connected) {
+          this.isResuming = false; // MESH: a planned move, the transports go on
         }
         this.emitBufferedEvents();
       })

@@ -614,7 +614,8 @@ export function getClientInfo(capabilities?: ClientInfo_Capability[]): ClientInf
     protocol: protocolVersion,
     clientProtocol,
     version: wrapperSdkInfo?.version ?? version,
-    otherSdks: wrapperSdkInfo ? `js:${version}` : undefined,
+    // MESH: tells the server that this client can be moved to another path
+    otherSdks: [...(wrapperSdkInfo ? [`js:${version}`] : []), 'cosmos-move:1'].join(','),
   });
 
   if (isReactNative()) {
