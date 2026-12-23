@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DataPacketBuffer } from './dataPacketBuffer';
 
 const item = (sequence: number, size: number, sent: boolean) => ({
@@ -7,13 +7,34 @@ const item = (sequence: number, size: number, sent: boolean) => ({
   sent,
 });
 
+/** MESH: what was sent is kept that long, the server may die with it */
+const kept = () => vi.advanceTimersByTime(3000);
+
 describe('DataPacketBuffer', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('keeps what was sent a moment ago', () => {
+    const buffer = new DataPacketBuffer();
+    buffer.push(item(1, 100, true));
+    vi.advanceTimersByTime(2000);
+    buffer.push(item(2, 100, true));
+
+    buffer.alignBufferedAmount(0);
+    expect(buffer.getAll().map((i) => i.sequence)).toEqual([1, 2]);
+
+    vi.advanceTimersByTime(1000);
+    buffer.alignBufferedAmount(0);
+    expect(buffer.getAll().map((i) => i.sequence)).toEqual([2]);
+  });
+
   it('trims sent packets down to the buffered amount', () => {
     const buffer = new DataPacketBuffer();
     buffer.push(item(1, 100, true));
     buffer.push(item(2, 100, true));
     buffer.push(item(3, 100, true));
 
+    kept();
     // 150 buffered bytes cover the last two packets; the first is fully delivered.
     buffer.alignBufferedAmount(150);
 
@@ -40,6 +61,7 @@ describe('DataPacketBuffer', () => {
 
     // Both sent packets are still in flight; nothing may be trimmed. With size accounting based
     // on the total (400) instead of sent bytes (200), both sent packets would be popped here.
+    kept();
     buffer.alignBufferedAmount(200);
 
     expect(buffer.getAll().map((i) => i.sequence)).toEqual([1, 2, 3, 4]);
@@ -58,6 +80,7 @@ describe('DataPacketBuffer', () => {
     expect(buffer.getAll().map((i) => i.sequence)).toEqual([1, 2]);
 
     buffer.markSent(second);
+    kept();
     buffer.alignBufferedAmount(50);
     expect(buffer.getAll().map((i) => i.sequence)).toEqual([2]);
   });

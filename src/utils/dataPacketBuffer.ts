@@ -10,7 +10,15 @@ export interface DataPacketItem {
    * bytes — those only ever contain sent packets.
    */
   sent: boolean;
+  /** MESH: when it was handed to the data channel */
+  sentAt?: number;
 }
+
+/**
+ * MESH: a packet that has left the channel may still be lost with the server, so it is kept that long
+ * for the replay on another one. Receivers drop what they have already.
+ */
+const keepSentMs = 3000;
 
 export class DataPacketBuffer {
   private buffer: DataPacketItem[] = [];
@@ -20,6 +28,7 @@ export class DataPacketBuffer {
   private _sentSize = 0;
 
   push(item: DataPacketItem) {
+    if (item.sent) item.sentAt = Date.now();
     this.buffer.push(item);
     this._totalSize += item.data.byteLength;
     if (item.sent) {
@@ -51,6 +60,7 @@ export class DataPacketBuffer {
   markSent(item: DataPacketItem) {
     if (!item.sent) {
       item.sent = true;
+      item.sentAt = Date.now();
       this._sentSize += item.data.byteLength;
     }
   }
@@ -84,6 +94,9 @@ export class DataPacketBuffer {
       // Unsent packets aren't part of the channel's bufferedAmount and are still awaiting the
       // resume replay — trimming them would silently lose them.
       if (!first.sent) {
+        break;
+      }
+      if (Date.now() - (first.sentAt ?? 0) < keepSentMs) {
         break;
       }
       if (this._sentSize - first.data.byteLength <= bufferedAmount) {

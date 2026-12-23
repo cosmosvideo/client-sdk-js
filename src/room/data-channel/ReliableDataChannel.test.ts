@@ -58,7 +58,7 @@ describe('ReliableDataChannel', () => {
     await channel.send(msg, channel.nextSequence());
 
     expect(dc.send).toHaveBeenCalledWith(msg);
-    expect(buffer.getAll()).toEqual([{ data: msg, sequence: 1, sent: true }]);
+    expect(buffer.getAll()).toMatchObject([{ data: msg, sequence: 1, sent: true }]);
   });
 
   it('queues unsent while sends are deferred (reconnect window)', async () => {

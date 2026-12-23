@@ -76,7 +76,7 @@ function setup(given: Partial<ServerList> = {}) {
       engine.relayOnly = relay;
       engine.emit(EngineEvent.Resuming, true);
     }),
-    joinElsewhere: vi.fn(async (url: string, relay?: RTCIceServer) => {
+    carryTo: vi.fn(async (url: string, relay?: RTCIceServer) => {
       engine.serverUrl = url;
       engine.relayOnly = relay;
       engine.emit(EngineEvent.Restarting);
@@ -143,7 +143,7 @@ describe('RouteKeeper', () => {
     expect(s.turns).toHaveLength(24);
     expect(s.looks).toHaveLength(0);
     expect(s.engine.changeWay).not.toHaveBeenCalled();
-    expect(s.engine.joinElsewhere).not.toHaveBeenCalled();
+    expect(s.engine.carryTo).not.toHaveBeenCalled();
   });
 
   it('begins with the ways that were clean in the round, three at a time', async () => {
@@ -162,7 +162,7 @@ describe('RouteKeeper', () => {
       ['eu|', 'us|turn:cf.test:3478', 'ap|', 'ap|turn:cf.test:3478'],
       ['eu|', 'eu|turn:cf.test:3478', 'eu|turn:us.test:3478', 'us|'],
     ]);
-    expect(s.engine.joinElsewhere).toHaveBeenCalledWith('wss://us.test', undefined);
+    expect(s.engine.carryTo).toHaveBeenCalledWith('wss://us.test', undefined);
   });
 
   it('looks at once when the line loses during the round, which goes on after it', async () => {
@@ -247,7 +247,7 @@ describe('RouteKeeper', () => {
     await s.call(25, 0.08); // measured clean, but not for the call
     expect(s.events()).toEqual(['better way', 'worse than measured', 'better way']);
     expect(s.looks[1].ways).toEqual(['eu|turn:cf.test:3478', 'us|', 'us|turn:cf.test:3478', 'ap|']);
-    expect(s.engine.joinElsewhere).toHaveBeenCalledWith('wss://us.test', undefined);
+    expect(s.engine.carryTo).toHaveBeenCalledWith('wss://us.test', undefined);
   });
 
   it('does not blame the new way for what is still lost on the old one', async () => {
@@ -288,14 +288,14 @@ describe('RouteKeeper', () => {
     }
     // both ways to the own server have been bad by then: another one, and that is the end of it
     expect(s.engine.changeWay).toHaveBeenCalledTimes(1);
-    expect(s.engine.joinElsewhere).toHaveBeenCalledTimes(1);
+    expect(s.engine.carryTo).toHaveBeenCalledTimes(1);
   });
 
   it('joins another server when no way to the own one is clean, and measures no more there', async () => {
     const s = await connected();
     Object.assign(s.world, { 'eu|': 0.05, 'eu|turn:cf.test:3478': 0.05 });
     await s.call(15, 0.05);
-    expect(s.engine.joinElsewhere).toHaveBeenCalledWith('wss://us.test', undefined);
+    expect(s.engine.carryTo).toHaveBeenCalledWith('wss://us.test', undefined);
     await s.call(60, 0);
     expect(s.looks).toHaveLength(1);
   });
@@ -310,7 +310,7 @@ describe('RouteKeeper', () => {
     s.engine.isBroken = true;
     s.engine.emit(EngineEvent.Resuming, false);
     await vi.advanceTimersByTimeAsync(1100);
-    expect(s.engine.joinElsewhere).toHaveBeenCalledWith('wss://ap.test'); // us lost 4 % before
+    expect(s.engine.carryTo).toHaveBeenCalledWith('wss://ap.test'); // us lost 4 % before
     s.engine.isBroken = false;
     await vi.advanceTimersByTimeAsync(16_000);
     expect(s.looks).toHaveLength(0);
@@ -323,7 +323,7 @@ describe('RouteKeeper', () => {
     s.engine.isBroken = true;
     s.engine.emit(EngineEvent.Resuming, false);
     await vi.advanceTimersByTimeAsync(5000);
-    expect(s.engine.joinElsewhere).not.toHaveBeenCalled();
+    expect(s.engine.carryTo).not.toHaveBeenCalled();
   });
 
   describe('over TCP', () => {
@@ -362,7 +362,7 @@ describe('RouteKeeper', () => {
       await s.call(15, 0);
       expect(s.looks).toHaveLength(1);
       expect(s.looks[0].at - start).toBeLessThanOrEqual(15_000);
-      expect(s.engine.joinElsewhere).toHaveBeenCalledWith('wss://us.test', undefined);
+      expect(s.engine.carryTo).toHaveBeenCalledWith('wss://us.test', undefined);
     });
 
     it('looks again a minute later while nothing is better', async () => {
@@ -429,7 +429,7 @@ describe('RouteKeeper', () => {
       s.engine.emit(EngineEvent.Connected);
       await s.call(90, 0);
       expect(s.engine.changeWay).not.toHaveBeenCalled();
-      expect(s.engine.joinElsewhere).not.toHaveBeenCalled();
+      expect(s.engine.carryTo).not.toHaveBeenCalled();
     });
 
     it('remembers a way that did not bring it over to UDP', async () => {

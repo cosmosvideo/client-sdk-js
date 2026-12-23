@@ -119,6 +119,8 @@ import {
  * heuristic: a far end that went away can keep reporting `connected` for longer than this.
  */
 const iceRestartEvidenceTimeout = 3 * 1000;
+/** MESH: the transports of a session that goes to another server work after about half a second */
+const carryTimeout = 5 * 1000;
 const leaveReconnect = 'leave-reconnect';
 
 /**
@@ -1141,6 +1143,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     );
 
     this.client.on(SignalClientEvent.Close, () => {
+      this.resumeWait?.abort(); // MESH
       this.handleDisconnect('signal', ReconnectReason.RR_SIGNAL_DISCONNECTED);
     });
 
@@ -1750,6 +1753,81 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     this.handleDisconnect(leaveReconnect);
   }
 
+  /** MESH: where the session was before it was taken along to another server, until it works there */
+  private carriedFrom?: string;
+
+  /** MESH: the session could not be taken along, a full reconnect to the server before follows. @internal */
+  onCarryFailed?: () => void;
+
+  /**
+   * MESH: goes to another server and takes the session along: the peer connection, the tracks and
+   * their IDs stay. A server that does not take it asks for a full reconnect. @internal
+   */
+  async carryTo(url: string, relay?: RTCIceServer) {
+    this.carriedFrom ??= this.url;
+    this.url = url;
+    this.reconnectAttempts = 0;
+    this.clearReconnectTimeout();
+    if (this.attemptingReconnect) {
+      this.reconnectAbortController?.abort();
+      this.resumeWait?.abort();
+      await this.client.close(); // an attempt that waits for the dead server ends with it
+      while (this.attemptingReconnect) await sleep(10);
+    }
+    this.changeWay(relay);
+  }
+
+  /** MESH: ends the wait for the transports of a resume */
+  private resumeWait?: AbortController;
+
+  /** MESH: what a server that does not know this session has to know about the media sent */
+  private sentMedia = new Map<
+    string,
+    { mid: string; mimeType: string; rids: Map<string, RTCOutboundRtpStreamStats> }
+  >();
+
+  private async readSentMedia() {
+    this.sentMedia.clear();
+    await Promise.all(
+      (this.pcManager?.publisher.getTransceivers() ?? []).map(async ({ mid, sender }) => {
+        if (!mid || !sender.track) return;
+        const rids = new Map<string, RTCOutboundRtpStreamStats>();
+        let mimeType = '';
+        const stats = await sender.getStats();
+        stats.forEach((s) => {
+          if (s.type !== 'outbound-rtp') return;
+          mimeType = stats.get(s.codecId)?.mimeType ?? mimeType;
+          if (s.rid) rids.set(s.rid, s);
+        });
+        this.sentMedia.set(sender.track.id, { mid, mimeType, rids });
+      }),
+    );
+  }
+
+  private describeSentMedia(pub: LocalTrackPublication, info?: TrackInfo) {
+    const sent = this.sentMedia.get(pub.track?.sender?.track?.id ?? '');
+    if (!info || !sent) return info;
+    const res = info.clone();
+    res.mid = sent.mid;
+    res.muted = pub.isMuted;
+    res.mimeType ||= sent.mimeType;
+    const order = [...sent.rids.keys()].sort((a, b) => 'qhf'.indexOf(a) - 'qhf'.indexOf(b));
+    for (const codec of res.codecs) {
+      codec.mid = sent.mid;
+      codec.mimeType ||= sent.mimeType;
+      for (const layer of codec.layers) {
+        const rid = order[layer.quality];
+        const s = sent.rids.get(rid) as
+          (RTCOutboundRtpStreamStats & { rtxSsrc?: number }) | undefined;
+        if (!s) continue;
+        layer.rid = rid;
+        layer.ssrc = s.ssrc;
+        layer.repairSsrc = s.rtxSsrc ?? 0;
+      }
+    }
+    return res;
+  }
+
   /** MESH: whether the connection goes over TCP @internal */
   async usesTcp() {
     return this.pcManager?.usesTcp();
@@ -1763,22 +1841,6 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       value: { case: 'user', value: new UserPacket({ topic: pingTopic, payload }) },
     });
     this.lossyChannel.send(packet.toBinary() as Uint8Array<ArrayBuffer>).catch(() => {});
-  }
-
-  /** MESH: gives the server up and joins another one. @internal */
-  async joinElsewhere(url: string, relay?: RTCIceServer) {
-    this.url = url;
-    this.relayOnly = relay;
-    this.reconnectAttempts = 0;
-    this.clearReconnectTimeout();
-    if (this.attemptingReconnect) {
-      this.reconnectAbortController?.abort();
-      await this.client.close(); // an attempt that waits for the dead server ends with it
-      while (this.attemptingReconnect) await sleep(10);
-    }
-    this.fullReconnectOnNext = true;
-    this.plannedMove = true; // no random wait
-    this.handleDisconnect(leaveReconnect);
   }
 
   private async attemptReconnect(reason?: ReconnectReason) {
@@ -1820,6 +1882,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     try {
       this.attemptingReconnect = true;
       if (fullReconnect) {
+        this.carriedFrom = undefined; // MESH: the server did not take the session
         await this.restartConnection(abortController.signal);
       } else {
         await this.resumeConnection(abortController.signal, reason, planned);
@@ -1829,6 +1892,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         return;
       }
       this.clearPendingReconnect();
+      this.carriedFrom = undefined; // MESH
       succeeded = true;
     } catch (e) {
       if (abortController.signal.aborted) {
@@ -1841,6 +1905,15 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         this.log.debug('received unrecoverable error', { error: e });
         // unrecoverable
         recoverable = false;
+      } else if (this.carriedFrom) {
+        // MESH: the browser has given up the old transports already, so the session cannot go on there
+        this.log.warn('the session could not be taken along', { to: this.url, error: e });
+        this.url = this.carriedFrom;
+        this.carriedFrom = undefined;
+        this.onCarryFailed?.();
+        this.fullReconnectOnNext = true;
+        this.plannedMove = true; // no random wait
+        this.reconnectAttempts = 0;
       } else if (fullReconnect || !(e instanceof SignalReconnectError)) {
         // a failed full reconnect stays a full reconnect; a failed resume can only be
         // resumed again for a signal-level error, otherwise it escalates
@@ -2010,6 +2083,9 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     this.emit(EngineEvent.Resuming, planned);
     // before the signal reconnects: the subscriber restart offer can follow its response at once
     const sessionsBeforeRestart = await this.pcManager.getIceSessions();
+    await this.readSentMedia().catch((error) =>
+      this.log.warn('no statistics of the media sent', { error }),
+    ); // MESH
     if (abortSignal.aborted) {
       // the engine closed during the snapshot; reconnecting now would reopen the signal socket
       this.log.info('resume cancelled after the ICE session snapshot');
@@ -2062,7 +2138,22 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     }
     await this.pcManager.triggerIceRestart();
 
-    await this.waitForPCReconnected(sessionsBeforeRestart);
+    // MESH: a server that is gone, or another way that does not work, is not worth the whole time
+    this.resumeWait = new AbortController();
+    try {
+      await this.waitForPCReconnected(
+        sessionsBeforeRestart,
+        this.resumeWait,
+        this.carriedFrom ? carryTimeout : undefined,
+      );
+    } catch (error) {
+      if (this.resumeWait.signal.aborted) {
+        throw new SignalReconnectError('Signal connection got severed during reconnect');
+      }
+      throw error;
+    } finally {
+      this.resumeWait = undefined;
+    }
 
     // re-check signal connection state before setting engine as resumed
     if (this.client.currentState !== SignalConnectionState.CONNECTED) {
@@ -2076,7 +2167,8 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       this.createDataChannels();
     }
 
-    if (res?.lastMessageSeq) {
+    if (res) {
+      // MESH: a server that does not know this session says 0, then all goes again; receivers drop what they have
       this.resendReliableMessagesForResume(res.lastMessageSeq).catch((error) => {
         this.log.warn('failed to resend reliable messages after resume', {
           ...this.logContext,
@@ -2133,23 +2225,29 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
   }
 
   /** a resume passes the ICE sessions from before the restart; a full reconnect starts fresh */
-  private async waitForPCReconnected(sessionsBeforeRestart?: IceSessions) {
+  private async waitForPCReconnected(
+    sessionsBeforeRestart?: IceSessions,
+    abortController?: AbortController,
+    timeout = this.peerConnectionTimeout,
+  ) {
     this.pcState = PCState.Reconnecting;
 
     this.log.debug('waiting for peer connection to reconnect');
     try {
       if (sessionsBeforeRestart && this.pcManager) {
         const start = Date.now();
-        const signals = await this.pcManager.waitForIceRestart(
-          sessionsBeforeRestart,
-          iceRestartEvidenceTimeout,
-        );
+        const signals = await Promise.race([
+          this.pcManager.waitForIceRestart(sessionsBeforeRestart, iceRestartEvidenceTimeout),
+          new Promise<{}>((resolve) =>
+            abortController?.signal.addEventListener('abort', () => resolve({ aborted: true })),
+          ),
+        ]);
         this.log.debug('ICE restart wait ended', { ...signals, elapsedMs: Date.now() - start });
       }
       if (!this.pcManager) {
         throw new UnexpectedConnectionState('PC manager is closed');
       }
-      await this.pcManager.ensurePCTransportConnection(undefined, this.peerConnectionTimeout);
+      await this.pcManager.ensurePCTransportConnection(abortController, timeout);
       this.pcState = PCState.Connected;
     } catch (e: any) {
       // TODO do we need a `failed` state here for the PC?
@@ -2531,7 +2629,10 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
           subscribe: !autoSubscribe,
           participantTracks: [],
         }),
-        publishTracks: getTrackPublicationInfo(localTracks),
+        publishTracks: getTrackPublicationInfo(localTracks).map((t, i) => {
+          t.track = this.describeSentMedia(localTracks.filter((p) => p.track)[i], t.track);
+          return t;
+        }),
         dataChannels: this.dataChannelsInfo(),
         trackSidsDisabled,
         datachannelReceiveStates: this.reliableReceivedState.map((seq, sid) => {

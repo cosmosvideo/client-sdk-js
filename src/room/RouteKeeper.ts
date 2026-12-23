@@ -33,8 +33,8 @@ import {
 //   the own line loses > 1 %   → a look: the present way next to the three most likely ones for 5-15 s, then
 //                                the next three; again a minute after the last, or when it loses more.
 //                                Over TCP nothing is lost, it comes late: > 5 % of our pings do
-//   another way is clearly better → the same server: nobody notices; another one: a reconnect
-//   the server dies            → another server that answers, without measuring
+//   another way is clearly better → the session goes over, to another server too
+//   the server dies            → the session goes to another server that answers, without measuring
 
 /** what the server says about the line of this client since it joined, both ways apart */
 export interface LineLoss {
@@ -190,16 +190,34 @@ export class RouteKeeper {
     this.reports = [];
     this.setTcp(engine, false);
     this.transportSeenAt = -Infinity;
+    let server = engine.serverUrl;
     engine.onLineLoss = (loss) => this.onReport(engine, loss);
     engine.onPing = (number) => this.lateness.answered(number);
     engine.onServerStops = () => {
       this.leaveServer(engine, 'the server stops').catch(this.onError);
       return true;
     };
-    engine.on(EngineEvent.Connected, () => this.startRound(engine));
+    engine.onCarryFailed = () => {
+      this.leaving = false; // the full reconnect that follows is because of the way
+    };
+    engine.on(EngineEvent.Connected, () => {
+      server = engine.serverUrl;
+      this.startRound(engine);
+    });
+    engine.on(EngineEvent.Resumed, () => {
+      this.leaving = false;
+      if (engine.serverUrl === server) return;
+      server = engine.serverUrl;
+      this.reports = [];
+      this.abortAll(); // it is about the ways of the other server
+      this.startRound(engine);
+    });
     engine.on(EngineEvent.Resuming, this.onResuming);
     engine.on(EngineEvent.Restarting, this.onRestarting);
-    engine.on(EngineEvent.Restarted, () => this.startRound(engine));
+    engine.on(EngineEvent.Restarted, () => {
+      server = engine.serverUrl;
+      this.startRound(engine);
+    });
   }
 
   stop() {
@@ -485,7 +503,7 @@ export class RouteKeeper {
       this.last = undefined;
       this.changed = { to: best.route, at: performance.now() };
       this.leaving = true;
-      await engine.joinElsewhere(best.route.url, best.route.relay);
+      await engine.carryTo(best.route.url, best.route.relay);
     }
   }
 
@@ -529,6 +547,6 @@ export class RouteKeeper {
       tookMs: Math.round(performance.now() - started),
     });
     this.changed = undefined;
-    await engine.joinElsewhere(url);
+    await engine.carryTo(url);
   }
 }

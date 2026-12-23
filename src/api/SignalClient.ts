@@ -762,7 +762,9 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
           reject(e);
         } finally {
           cleanupAbortHandlers();
-          if (previous) {
+          if (previous && new URL(previous.url).host !== new URL(rtcUrl).host) {
+            previous.close({ closeCode: 1000, reason: 'carried to another server' });
+          } else if (previous) {
             // MESH: the server closes it when it takes over the new one, this is for the case it does not
             setTimeout(
               () => previous.close({ closeCode: 1000, reason: 'moved' }),
