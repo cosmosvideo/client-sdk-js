@@ -47,6 +47,7 @@ import DeviceManager from './DeviceManager';
 import { type PreparePublicationOptions, PreparedPublicationState } from './PreparedPublication';
 import RTCEngine, { type RegionStrategy } from './RTCEngine';
 import { DEFAULT_MAX_AGE_MS, RegionUrlProvider } from './RegionUrlProvider';
+import { RouteKeeper } from './RouteKeeper';
 import type { DataChannelKind } from './data-channel/types';
 import type LocalDataTrack from './data-track/LocalDataTrack';
 import type RemoteDataTrack from './data-track/RemoteDataTrack';
@@ -306,6 +307,9 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     this.options = { ...roomOptionDefaults, ...options };
 
     this.log = getLogger(this.options.loggerName ?? LoggerNames.Room, () => this.logContext);
+    if (this.options.servers) {
+      this.keeper = new RouteKeeper(this, this.options.servers); // MESH
+    }
     // its own logger name, so the stats dumps can be silenced or routed
     // separately from the rest of the room's logs
     this.statsLog = getLogger(LoggerNames.Stats, () => this.logContext);
@@ -534,6 +538,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     this.engine = new RTCEngine(this.options);
     this.engine.preparedPublications = this.preparedPublications;
     this.applySlotsToEngine();
+    this.keeper?.watch(this.engine);
 
     this.engine
       .on(EngineEvent.ParticipantUpdate, this.handleParticipantUpdates)
@@ -662,6 +667,14 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
       this.slots.e2eeManager.setupEngine(this.engine);
     }
     this.extensionResults.forEach((result) => result.onEngineCreated?.(this.engine));
+  }
+
+  /** MESH: only when the app has given the list of servers */
+  private keeper?: RouteKeeper;
+
+  /** MESH @internal */
+  logRoute(decision: object) {
+    this.log.info('route', decision);
   }
 
   private createRegionStrategy(): RegionStrategy {
@@ -835,6 +848,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         });
     }
 
+    const tried: string[] = []; // MESH
     const connectFn = async (
       resolve: () => void,
       reject: (reason: any) => void,
@@ -864,10 +878,31 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         if (abortController.signal.aborted) {
           throw ConnectionError.cancelled('Connection attempt aborted');
         }
-        await this.attemptConnection(regionUrl ?? url, token, opts, abortController);
+        let target = regionUrl ?? url;
+        if (this.keeper && !regionUrl) {
+          target = (await this.keeper.first()) ?? url; // MESH
+          if (abortController.signal.aborted) {
+            throw ConnectionError.cancelled('Connection attempt aborted');
+          }
+        }
+        tried.push(target);
+        await this.attemptConnection(target, token, opts, abortController);
         this.abortController = undefined;
         resolve();
       } catch (error) {
+        if (
+          this.keeper &&
+          error instanceof ConnectionError &&
+          canFailOverToAnotherRegion(error) &&
+          !abortController.signal.aborted
+        ) {
+          const next = await this.keeper.first(tried); // MESH
+          if (next && !abortController.signal.aborted) {
+            this.recreateEngine(true);
+            await connectFn(resolve, reject, next);
+            return;
+          }
+        }
         if (
           this.regionUrlProvider &&
           error instanceof ConnectionError &&
@@ -952,6 +987,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         maxRetries: connectOptions.maxRetries,
         e2eeEnabled: !!this.slots.e2eeManager,
         websocketTimeout: connectOptions.websocketTimeout,
+        choosesRoute: !!this.keeper,
       },
       abortController.signal,
       !roomOptions.singlePeerConnection,
@@ -1031,6 +1067,8 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     this.localParticipant.identity = getTokenIdentity(token) ?? '';
     if (this.regionUrlProvider?.isCloud()) {
       engine.setRegionStrategy(this.createRegionStrategy());
+    } else if (this.keeper) {
+      engine.setRegionStrategy(this.keeper.strategy(engine)); // MESH
     }
 
     this.acquireAudioContext(true).catch((error) =>
@@ -1913,6 +1951,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     }
 
     this.regionUrl = undefined;
+    this.keeper?.stop();
 
     // Notify region provider about disconnect to potentially stop auto-refetch
     if (this.regionUrlProvider) {

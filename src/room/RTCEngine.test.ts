@@ -468,6 +468,22 @@ describe('RTCEngine', () => {
     });
   });
 
+  it('sends again after a message has failed in the middle of a full reconnect', async () => {
+    const engine = new RTCEngine(roomOptionDefaults);
+    const ensure = vi
+      .spyOn(engine, 'ensureDataTransportConnected')
+      .mockRejectedValueOnce(new UnexpectedConnectionState('PC manager is closed'))
+      .mockResolvedValue(undefined);
+    const connected = () =>
+      (
+        engine as unknown as { ensurePublisherConnected(kind: DataChannelKind): Promise<void> }
+      ).ensurePublisherConnected(DataChannelKind.RELIABLE);
+    await expect(connected()).rejects.toThrow('PC manager is closed');
+    await expect(connected()).resolves.toBeUndefined();
+    await connected();
+    expect(ensure).toHaveBeenCalledTimes(2); // a good answer is still remembered
+  });
+
   describe('sendDataTrackFrame', () => {
     it('ensures the publisher is connected before sending (direct data-track path)', async () => {
       const engine = new RTCEngine(roomOptionDefaults);
@@ -1777,7 +1793,9 @@ describe('RTCEngine: moves to another path', () => {
     let release!: () => void;
     const transports = new Promise<void>((resolve) => (release = resolve));
     const publisher = Object.assign(offersHeld, {
-      waitForAnswer: async () => void calls.push('waitForAnswer'),
+      waitForAnswer: async () => {
+        calls.push('waitForAnswer');
+      },
     });
     Object.assign(engine as any, {
       _isClosed: false,
@@ -1788,11 +1806,15 @@ describe('RTCEngine: moves to another path', () => {
         currentState: PCTransportState.CONNECTED,
         getIceSessions: async () => ({}),
         updateConfiguration: () => {},
-        triggerIceRestart: async () => void calls.push('iceRestart'),
+        triggerIceRestart: async () => {
+          calls.push('iceRestart');
+        },
       },
       client: {
         currentState: SignalConnectionState.CONNECTED,
-        reconnect: async (...args: unknown[]) => void calls.push(`reconnect ${args[4]}`),
+        reconnect: async (...args: unknown[]) => {
+          calls.push(`reconnect ${args[4]}`);
+        },
         setReconnected: () => calls.push('queue'),
       },
       setupSignalClientCallbacks: () => {},

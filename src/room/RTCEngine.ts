@@ -73,6 +73,7 @@ import PCTransport, { PCEvents } from './PCTransport';
 import { type IceSessions, PCTransportManager, PCTransportState } from './PCTransportManager';
 import { type PreparedPublicationState, reservedSenderCid } from './PreparedPublication';
 import type { ReconnectContext, ReconnectPolicy } from './ReconnectPolicy';
+import type { LineLoss } from './RouteKeeper';
 import { DataChannelManager } from './data-channel/DataChannelManager';
 import type { FlowControlledDataChannel } from './data-channel/FlowControlledDataChannel';
 import type { LossyDataChannel } from './data-channel/LossyDataChannel';
@@ -183,6 +184,21 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
   get pendingReconnect() {
     return !!this.reconnectTimeout;
+  }
+
+  /** MESH @internal */
+  get serverUrl() {
+    return this.url;
+  }
+
+  /** MESH: the token of the session, it is good for every server @internal */
+  get accessToken() {
+    return this.token;
+  }
+
+  /** MESH: it tries to get its connection back @internal */
+  get isBroken() {
+    return this.pendingReconnect || this.attemptingReconnect;
   }
 
   get serverVersion(): string | undefined {
@@ -330,6 +346,15 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
    * renegotiation bursts.
    */
   private pendingNegotiationAborts = new Set<() => void>();
+
+  /** MESH: the only way to the server when it is not the straight one @internal */
+  relayOnly?: RTCIceServer;
+
+  /** MESH: the server is stopping; true: somebody looks for another one @internal */
+  onServerStops?: () => boolean;
+
+  /** MESH: what the server says about the own line @internal */
+  onLineLoss?: (loss: LineLoss) => void;
 
   constructor(private options: InternalRoomOptions) {
     super();
@@ -1124,6 +1149,9 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         this.log.debug('updating regions');
         this.emit(EngineEvent.ServerRegionsReported, leave.regions);
       }
+      if (leave.reason === DisconnectReason.SERVER_SHUTDOWN && this.onServerStops?.()) {
+        return; // MESH
+      }
       switch (leave.action) {
         case LeaveRequest_Action.DISCONNECT:
           this.emit(EngineEvent.Disconnected, leave?.reason);
@@ -1187,6 +1215,12 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     rtcConfig.sdpSemantics = 'unified-plan';
     // @ts-ignore
     rtcConfig.continualGatheringPolicy = 'gather_continually';
+
+    if (this.relayOnly) {
+      rtcConfig.iceServers = [this.relayOnly]; // MESH
+      rtcConfig.iceTransportPolicy = 'relay';
+      return rtcConfig;
+    }
 
     if (!serverResponse) {
       return rtcConfig;
@@ -1319,6 +1353,11 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
           return;
         }
         this.reliableReceivedState.set(dp.participantSid, dp.sequence);
+      }
+
+      if (this.onLineLoss && isLineLoss(dp)) {
+        this.onLineLoss(JSON.parse(new TextDecoder().decode(dp.value.value.payload))); // MESH
+        return;
       }
 
       if (dp.value?.case === 'speaker') {
@@ -1694,6 +1733,29 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
   reconnect(reason: ReconnectReason = ReconnectReason.RR_UNKNOWN) {
     this.fullReconnectOnNext = true;
     this.handleDisconnect('reconcile', reason);
+  }
+
+  /** MESH: another way to the same server, without a break. @internal */
+  changeWay(relay?: RTCIceServer) {
+    this.relayOnly = relay;
+    this.plannedMove = true;
+    this.handleDisconnect(leaveReconnect);
+  }
+
+  /** MESH: gives the server up and joins another one. @internal */
+  async joinElsewhere(url: string, relay?: RTCIceServer) {
+    this.url = url;
+    this.relayOnly = relay;
+    this.reconnectAttempts = 0;
+    this.clearReconnectTimeout();
+    if (this.attemptingReconnect) {
+      this.reconnectAbortController?.abort();
+      await this.client.close(); // an attempt that waits for the dead server ends with it
+      while (this.attemptingReconnect) await sleep(10);
+    }
+    this.fullReconnectOnNext = true;
+    this.plannedMove = true; // no random wait
+    this.handleDisconnect(leaveReconnect);
   }
 
   private async attemptReconnect(reason?: ReconnectReason) {
@@ -2268,7 +2330,14 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
   private async ensurePublisherConnected(kind: DataChannelKind) {
     if (!this.publisherConnectionPromise) {
-      this.publisherConnectionPromise = this.ensureDataTransportConnected(kind, false);
+      const attempt = this.ensureDataTransportConnected(kind, false);
+      this.publisherConnectionPromise = attempt;
+      // MESH: a message sent in the middle of a full reconnect fails; those after it must not
+      attempt.catch(() => {
+        if (this.publisherConnectionPromise === attempt) {
+          this.publisherConnectionPromise = undefined;
+        }
+      });
     }
     await this.publisherConnectionPromise;
   }
@@ -2637,6 +2706,13 @@ export type EngineEventCallbacks = {
 export interface RegionStrategy {
   getNextUrl(abortSignal?: AbortSignal): Promise<string | null>;
   resetAttempts(): void;
+}
+
+/** MESH: what the server says about the own line. Nobody else can send it: theirs carry their SID. */
+function isLineLoss(
+  dp: DataPacket,
+): dp is DataPacket & { value: { case: 'user'; value: UserPacket } } {
+  return dp.value?.case === 'user' && dp.value.value.topic === 'cosmos.loss' && !dp.participantSid;
 }
 
 function applyUserDataCompat(newObj: DataPacket, oldObj: UserPacket) {

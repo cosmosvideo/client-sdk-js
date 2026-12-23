@@ -104,6 +104,8 @@ export interface SignalOptions {
   maxRetries: number;
   e2eeEnabled: boolean;
   websocketTimeout: number;
+  /** MESH: the client changes its way by itself, the server shall not */
+  choosesRoute?: boolean;
 }
 
 type SignalMessage = SignalRequest['message'];
@@ -483,7 +485,7 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
       this.connectOptions = opts;
       this.useV0SignalPath = useV0Path;
 
-      const clientInfo = getClientInfo(opts.clientInfoCapabilities);
+      const clientInfo = getClientInfo(opts.clientInfoCapabilities, opts.choosesRoute);
       const params = useV0Path
         ? createConnectionParams(token, clientInfo, opts)
         : await createJoinRequestConnectionParams(

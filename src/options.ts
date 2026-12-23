@@ -123,6 +123,23 @@ export interface InternalRoomOptions {
    * Options controlling data stream behavior for this room.
    */
   dataStream?: RoomDataStreamOptions;
+
+  /** MESH: the servers of the room. With it the SDK chooses the server and the way to it by itself. */
+  servers?: ServerList;
+}
+
+/** MESH: servers that keep one room together, any of them will do. */
+export interface ServerList {
+  /** addresses as for `connect()` */
+  urls: string[];
+  /** TURN servers outside, a way to every server */
+  relays?: RTCIceServer[];
+  /** TURN on the servers themselves: a way to the present server through another one */
+  ownRelays?: RTCIceServer[];
+  /** ms between two searches while the line loses and no way is better, 60 000 by default */
+  repeatMs?: number;
+  /** what the SDK has measured and decided, for the logs of the app */
+  onDecision?: (decision: object) => void;
 }
 
 /**

@@ -603,7 +603,10 @@ export function setWrapperSdkInfo(info: WrapperSdkInfo | undefined) {
   wrapperSdkInfo = info;
 }
 
-export function getClientInfo(capabilities?: ClientInfo_Capability[]): ClientInfo {
+export function getClientInfo(
+  capabilities?: ClientInfo_Capability[],
+  choosesRoute?: boolean,
+): ClientInfo {
   let sdk = isReactNative() ? ClientInfo_SDK.REACT_NATIVE : ClientInfo_SDK.JS;
   if (wrapperSdkInfo) {
     sdk = ClientInfo_SDK[wrapperSdkInfo.sdk];
@@ -614,8 +617,11 @@ export function getClientInfo(capabilities?: ClientInfo_Capability[]): ClientInf
     protocol: protocolVersion,
     clientProtocol,
     version: wrapperSdkInfo?.version ?? version,
-    // MESH: tells the server that this client can be moved to another path
-    otherSdks: [...(wrapperSdkInfo ? [`js:${version}`] : []), 'cosmos-move:1'].join(','),
+    // MESH: whether the server moves this client to another path, or only tells it what its line loses
+    otherSdks: [
+      ...(wrapperSdkInfo ? [`js:${version}`] : []),
+      choosesRoute ? 'cosmos-route:1' : 'cosmos-move:1',
+    ].join(','),
   });
 
   if (isReactNative()) {
