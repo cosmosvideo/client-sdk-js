@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { type Measured, betterRoute, lookForMs, rankRoutes } from './routes';
+import {
+  type Measured,
+  type Route,
+  average,
+  betterRoute,
+  cleanUdp,
+  lookForMs,
+  orderRoutes,
+  rankRoutes,
+} from './routes';
 
 const way = (url: string, loss: number, rttMs: number, more: Partial<Measured> = {}): Measured => ({
   route: { url },
@@ -53,6 +62,22 @@ describe('choice of a route', () => {
     expect(betterRoute(all, eu)?.route.url).toBe('us');
   });
 
+  it('takes the clean way over UDP to the own server for who is on TCP', () => {
+    const tcp = way('eu', 0, 20, { tcp: true });
+    const turn = (loss: number, rttMs = 90) => way('eu', loss, rttMs, relay('eu', 'turn:cf'));
+    expect(cleanUdp([tcp, turn(0.01), way('us', 0, 20)], eu)?.route.relay?.urls).toBe('turn:cf');
+    expect(cleanUdp([tcp, turn(0.011), way('us', 0, 20)], eu)).toBe(undefined);
+    expect(cleanUdp([tcp, turn(0, 501)], eu)).toBe(undefined);
+    expect(cleanUdp([tcp, { ...turn(0), packets: 0 }], eu)).toBe(undefined);
+  });
+
+  it('compares ways over TCP by what comes late, which proves less when it comes in runs', () => {
+    const tcp = (url: string, loss: number, proof: number) =>
+      way(url, loss, 20, { tcp: true, lossDown: loss, proof, packets: 750 });
+    expect(betterRoute([tcp('eu', 0.1, 40), tcp('us', 0, 750)], eu)).toBe(undefined);
+    expect(betterRoute([tcp('eu', 0.2, 150), tcp('us', 0.01, 300)], eu)?.route.url).toBe('us');
+  });
+
   it('stays when the best way is not half a point better', () => {
     expect(betterRoute([way('eu', 0.006, 90), way('us', 0.002, 20)], eu)).toBe(undefined);
   });
@@ -87,5 +112,43 @@ describe('choice of a route', () => {
   it('leaves a way that has stopped working', () => {
     const all = [way('eu', 1, 20, { packets: 0 }), way('us', 0.01, 90)];
     expect(betterRoute(all, eu)?.route.url).toBe('us');
+  });
+
+  it('tries the ways in the order of what is known, ways that do not work last', () => {
+    const measured = [
+      way('dead', 1, Infinity, { packets: 0 }),
+      way('tcp', 0, 20, { tcp: true }),
+      way('far', 0, 501),
+      way('bad', 0.05, 20),
+      way('us', 0, 90),
+      way('ap', 0, 30),
+      way('eu', 0.002, 120, relay('eu', 'turn:cf')),
+    ];
+    const all: Route[] = [...measured.map((m) => m.route), { url: 'new' }];
+    expect(orderRoutes(all, measured, eu).map((r) => r.url)).toEqual([
+      'eu',
+      'ap',
+      'us',
+      'new',
+      'bad',
+      'far',
+      'tcp',
+      'dead',
+    ]);
+  });
+
+  it('keeps the order of the list while nothing is known, the own server first', () => {
+    const all: Route[] = [{ url: 'us' }, relay('eu', 'turn:cf').route, { url: 'ap' }];
+    expect(orderRoutes(all, [], eu).map((r) => r.url)).toEqual(['eu', 'us', 'ap']);
+  });
+
+  it('counts a turn in which a way did not work as lost', () => {
+    const all = average([
+      way('us', 0.01, 90, { packets: 200 }),
+      way('us', 1, Infinity, { packets: 0, lossDown: 1 }),
+      way('us', 0.01, 80, { packets: 200 }),
+    ]);
+    expect(all).toMatchObject({ packets: 400, rttMs: 80 });
+    expect(all.lossUp).toBeCloseTo(0.34);
   });
 });

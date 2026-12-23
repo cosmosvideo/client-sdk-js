@@ -42,7 +42,7 @@ import {
   Transcription,
   UnpublishDataTrackResponse,
   UpdateSubscription,
-  type UserPacket,
+  UserPacket,
 } from '@livekit/protocol';
 import { EventEmitter } from 'events';
 import type { MediaAttributes } from 'sdp-transform';
@@ -355,6 +355,9 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
   /** MESH: what the server says about the own line @internal */
   onLineLoss?: (loss: LineLoss) => void;
+
+  /** MESH: a ping came back @internal */
+  onPing?: (number: number) => void;
 
   constructor(private options: InternalRoomOptions) {
     super();
@@ -1355,8 +1358,13 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         this.reliableReceivedState.set(dp.participantSid, dp.sequence);
       }
 
-      if (this.onLineLoss && isLineLoss(dp)) {
+      if (this.onLineLoss && isFromServer(dp, 'cosmos.loss')) {
         this.onLineLoss(JSON.parse(new TextDecoder().decode(dp.value.value.payload))); // MESH
+        return;
+      }
+
+      if (this.onPing && isFromServer(dp, pingTopic)) {
+        this.onPing(new DataView(dp.value.value.payload.slice().buffer).getUint32(0)); // MESH
         return;
       }
 
@@ -1740,6 +1748,21 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     this.relayOnly = relay;
     this.plannedMove = true;
     this.handleDisconnect(leaveReconnect);
+  }
+
+  /** MESH: whether the connection goes over TCP @internal */
+  async usesTcp() {
+    return this.pcManager?.usesTcp();
+  }
+
+  /** MESH: the server sends it back over the same connection. @internal */
+  ping(number: number) {
+    const payload = new Uint8Array(4);
+    new DataView(payload.buffer).setUint32(0, number);
+    const packet = new DataPacket({
+      value: { case: 'user', value: new UserPacket({ topic: pingTopic, payload }) },
+    });
+    this.lossyChannel.send(packet.toBinary() as Uint8Array<ArrayBuffer>).catch(() => {});
   }
 
   /** MESH: gives the server up and joins another one. @internal */
@@ -2708,11 +2731,15 @@ export interface RegionStrategy {
   resetAttempts(): void;
 }
 
+/** MESH: comes back from the server as it was sent */
+const pingTopic = 'cosmos.ping';
+
 /** MESH: what the server says about the own line. Nobody else can send it: theirs carry their SID. */
-function isLineLoss(
+function isFromServer(
   dp: DataPacket,
+  topic: string,
 ): dp is DataPacket & { value: { case: 'user'; value: UserPacket } } {
-  return dp.value?.case === 'user' && dp.value.value.topic === 'cosmos.loss' && !dp.participantSid;
+  return dp.value?.case === 'user' && dp.value.value.topic === topic && !dp.participantSid;
 }
 
 function applyUserDataCompat(newObj: DataPacket, oldObj: UserPacket) {

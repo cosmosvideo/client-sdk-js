@@ -1,5 +1,6 @@
 import type { ServerList } from '../options';
 import type { CoreRoom } from './CoreRoom';
+import { Lateness } from './Lateness';
 import type RTCEngine from './RTCEngine';
 import type { RegionStrategy } from './RTCEngine';
 import { EngineEvent } from './events';
@@ -7,7 +8,9 @@ import {
   type LossSeen,
   type Measured,
   type Route,
+  average,
   betterRoute,
+  cleanUdp,
   firstToAnswer,
   isMore,
   longestMeasureMs,
@@ -16,14 +19,20 @@ import {
   lossStep,
   measureRoutes,
   missingSoundMs,
+  orderRoutes,
   sameRoute,
+  seenOn,
   shortestMeasureMs,
 } from './routes';
 
 // MESH: everything in this file is ours. Keeps the room on the best way to the group of servers.
 //
-//   the room has connected     → every way to every server is measured for 15 s, the call goes on
-//   the own line loses > 1 %   → the same for 5-15 s; again after a minute, or when it loses more
+//   the room has connected     → the round: every way to every server, two at a time, again every 30 min.
+//                                It moves nobody, it only tells a look where to begin. But who is on TCP
+//                                goes over to a clean way over UDP to the same server: nobody notices
+//   the own line loses > 1 %   → a look: the present way next to the three most likely ones for 5-15 s, then
+//                                the next three; again a minute after the last, or when it loses more.
+//                                Over TCP nothing is lost, it comes late: > 5 % of our pings do
 //   another way is clearly better → the same server: nobody notices; another one: a reconnect
 //   the server dies            → another server that answers, without measuring
 
@@ -40,6 +49,14 @@ const longestLookMs = 30_000;
 const minLost = 10;
 /** loss that has grown by that much is measured at once */
 const growth = 0.01;
+/** the present way and that many others at once: about 160 kbit/s */
+const lookWays = 3;
+/** in the round that many ways at once: about 80 kbit/s */
+const roundWays = 2;
+const turnMs = 5000;
+/** every way gets its turns apart from each other, so that a short trouble does not spoil just one */
+const turnsForEach = 3;
+const roundEveryMs = 30 * 60_000;
 /** no better way: how long until the next look */
 const repeatMs = 60_000;
 /** the browser stays on the old way for some seconds after the change, up to 6 were seen */
@@ -48,10 +65,17 @@ const settleMs = 10_000;
 const trialMs = 60_000;
 /** how long the loss really seen on such a way counts more than what is measured */
 const rememberMs = 60 * 60_000;
+/** over TCP: so many of the pings of so long a time come late */
+const lateLimit = 0.05;
+const lateForMs = 15_000;
+const pingEveryMs = 100;
+const minPings = 100;
+/** the browser may go over to TCP, or back, at any time */
+const transportEveryMs = 10_000;
 /** the own server gets that long to answer before the room looks elsewhere, and the best others too */
 const answerMs = 1000;
 
-const round = (m: Measured) => ({
+const shown = (m: Measured) => ({
   url: m.route.url,
   relay: m.route.relay?.urls,
   packets: m.packets,
@@ -80,13 +104,16 @@ export class RouteKeeper {
 
   private reports: Reported[] = [];
 
-  private busy = false;
+  /** the present look */
+  private looking?: Promise<void>;
 
-  /** a look that waits for the end of the present one */
-  private next?: () => void;
+  /** the present turn of the round */
+  private turn?: AbortController;
+
+  private nextRound?: ReturnType<typeof setTimeout>;
 
   /** the last look that found nothing better */
-  private last?: { startedAt: number } & LossSeen;
+  private last?: { endedAt: number } & LossSeen;
 
   /** the last numbers of every way */
   private measured: Measured[] = [];
@@ -95,6 +122,20 @@ export class RouteKeeper {
   private known: { route: Route; loss: number; at: number }[] = [];
 
   private changed?: { to: Route; at: number };
+
+  /** the connection goes over TCP, so we ping and count what comes late */
+  private tcp = false;
+
+  private transportSeenAt = -Infinity;
+
+  private lateness = new Lateness(pingEveryMs, lateForMs);
+
+  private pings = 0;
+
+  private pinging?: ReturnType<typeof setInterval>;
+
+  /** the connection has just changed: what comes late now is about the old way */
+  private quietUntil = 0;
 
   /** the next restart is our own */
   private leaving = false;
@@ -117,8 +158,10 @@ export class RouteKeeper {
   /** The first to answer of those that lost least when they were measured, then of all. */
   private async another(exclude: string[]) {
     const all = this.adjust(this.measured);
-    const loss = (url: string) =>
-      Math.min(1, ...all.filter((m) => m.route.url === url).map(lossOf));
+    const loss = (url: string) => {
+      const ways = all.filter((m) => m.route.url === url);
+      return ways.length ? Math.min(...ways.map(lossOf)) : 0; // not measured yet: may be clean
+    };
     const others = this.list.urls.filter((url) => !exclude.includes(url));
     const least = Math.min(...others.map(loss));
     const worst = others.filter((url) => loss(url) >= least + lossStep);
@@ -145,20 +188,24 @@ export class RouteKeeper {
     if (this.engine === engine) return;
     this.engine = engine;
     this.reports = [];
+    this.setTcp(engine, false);
+    this.transportSeenAt = -Infinity;
     engine.onLineLoss = (loss) => this.onReport(engine, loss);
+    engine.onPing = (number) => this.lateness.answered(number);
     engine.onServerStops = () => {
       this.leaveServer(engine, 'the server stops').catch(this.onError);
       return true;
     };
-    engine.on(EngineEvent.Connected, () => this.onConnected(engine));
+    engine.on(EngineEvent.Connected, () => this.startRound(engine));
     engine.on(EngineEvent.Resuming, this.onResuming);
     engine.on(EngineEvent.Restarting, this.onRestarting);
-    engine.on(EngineEvent.Restarted, () => this.onConnected(engine));
+    engine.on(EngineEvent.Restarted, () => this.startRound(engine));
   }
 
   stop() {
     this.engine = undefined;
-    this.abortLook();
+    clearInterval(this.pinging);
+    this.abortAll();
   }
 
   private onError = (error: unknown) => this.tell({ event: 'failed', error: `${error}` });
@@ -170,17 +217,13 @@ export class RouteKeeper {
 
   // ---- when to look ----------------------------------------------------------
 
-  /** The server was the first to answer, which says nothing about its loss. */
-  private onConnected(engine: RTCEngine) {
-    if (this.engine !== engine) return;
-    if (this.changed && !this.leaving && this.changed.to.url === engine.serverUrl) return; // measured already
-    this.look(engine, 'connected', undefined, longestMeasureMs);
-  }
-
   private onReport(engine: RTCEngine, loss: LineLoss) {
     if (this.engine !== engine) return;
     const now = { ...loss, at: performance.now() };
     if (this.changed && now.at - this.changed.at < settleMs) return;
+    if (now.at - this.transportSeenAt >= transportEveryMs) {
+      this.lookAtTransport(engine).catch(this.onError);
+    }
     const before = this.reports[this.reports.length - 1];
     if (before && (now.up.packets < before.up.packets || now.down.packets < before.down.packets)) {
       this.reports = []; // another session
@@ -188,49 +231,88 @@ export class RouteKeeper {
     this.reports.push(now);
     // a report comes every 2.5 s, and never on the dot
     while (now.at - this.reports[0].at > longestLookMs + 1000) this.reports.shift();
-    if (this.busy) return;
+    if (this.looking) return;
 
-    // the more is lost the sooner: 1 % for 30 s, 6 % for 5 s. Of all times the worst counts: a longer one
-    // may begin before the loss did
-    const bad = this.reports
-      .filter((r) => now.at - r.at >= shortestLookMs - 1000)
-      .map((r) => worse(r, now))
-      .filter((l) => l.loss * l.ms >= missingSoundMs && l.loss * l.packets >= minLost)
-      .sort((a, b) => b.loss - a.loss);
+    const bad = this.tcp ? this.tooLate() : this.tooMuchLost(now);
     if (!bad.length) return;
     const { last } = this;
     const more = bad.find((l) => !last || (l.loss - last.loss >= growth && isMore(l, last)));
     if (more) {
       this.look(engine, last ? 'loses more' : 'loses', more);
-    } else if (now.at - last!.startedAt >= (this.list.repeatMs ?? repeatMs)) {
+    } else if (now.at - last!.endedAt >= (this.list.repeatMs ?? repeatMs)) {
       this.look(engine, 'still loses', bad[0], longestMeasureMs);
     }
   }
 
-  private look(engine: RTCEngine, why: string, seen?: LossSeen, minMs?: number) {
-    if (this.engine !== engine) return;
-    if (this.busy) {
-      this.next = () => this.look(engine, why, seen, minMs);
-      return;
-    }
-    this.busy = true;
-    if (seen) this.changedForNothing(seen.loss);
+  private tooMuchLost(now: Reported): LossSeen[] {
+    // the more is lost the sooner: 1 % for 30 s, 6 % for 5 s. Of all times the worst counts: a longer one
+    // may begin before the loss did
+    return this.reports
+      .filter((r) => now.at - r.at >= shortestLookMs - 1000)
+      .map((r) => worse(r, now))
+      .filter((l) => l.loss * l.ms >= missingSoundMs && l.loss * l.packets >= minLost)
+      .sort((a, b) => b.loss - a.loss);
+  }
+
+  private tooLate(): LossSeen[] {
+    const late = this.lateness.seen();
+    if (!late || late.count < minPings || late.ms < lateForMs - 1000) return [];
+    return late.loss > lateLimit ? [{ loss: late.loss, packets: late.packets }] : [];
+  }
+
+  private async lookAtTransport(engine: RTCEngine) {
+    this.transportSeenAt = performance.now();
+    const tcp = await engine.usesTcp();
+    if (this.engine !== engine || tcp === undefined || tcp === this.tcp) return;
+    this.setTcp(engine, tcp);
+    this.tell({ event: tcp ? 'on TCP' : 'on UDP', url: engine.serverUrl });
+  }
+
+  private setTcp(engine: RTCEngine, tcp: boolean) {
+    this.tcp = tcp;
+    this.last = undefined; // lost and late are not the same
+    this.reports = [];
+    this.lateness.reset();
+    clearInterval(this.pinging);
+    if (!tcp) return;
+    this.pinging = setInterval(() => {
+      if (engine.isBroken || performance.now() < this.quietUntil) {
+        this.lateness.reset();
+        return;
+      }
+      this.lateness.tick();
+      this.lateness.sent(this.pings);
+      engine.ping(this.pings++);
+    }, pingEveryMs);
+  }
+
+  /** The connection changes: count anew when it has settled, and see what it goes over. */
+  private newConnection() {
+    this.quietUntil = performance.now() + settleMs;
+    this.transportSeenAt = -Infinity;
+    this.lateness.reset();
+  }
+
+  private look(engine: RTCEngine, why: string, seen: LossSeen, minMs?: number) {
+    this.changedForNothing(seen.loss);
+    this.turn?.abort(); // the round waits
     const { signal } = this.abort;
-    this.search(engine, why, signal, seen, minMs)
-      .catch((error) => signal.aborted || this.onError(error))
+    this.looking = this.search(engine, why, signal, seen, minMs)
+      .catch((error) => {
+        if (!signal.aborted) this.onError(error);
+      })
       .finally(() => {
-        this.busy = false;
+        this.looking = undefined;
         this.reports = [];
-        const { next } = this;
-        this.next = undefined;
-        next?.();
+        this.lateness.forget();
       });
   }
 
-  private abortLook() {
+  private abortAll() {
     this.abort.abort();
     this.abort = new AbortController();
-    this.next = undefined;
+    this.turn?.abort();
+    clearTimeout(this.nextRound);
   }
 
   // ---- what is known ---------------------------------------------------------
@@ -257,6 +339,79 @@ export class RouteKeeper {
       return { ...m, lossUp: Math.max(m.lossUp, known.loss) };
     });
 
+  private remember(all: Measured[]) {
+    const others = this.measured.filter((m) => !all.some((a) => sameRoute(a.route, m.route)));
+    this.measured = [...others, ...all];
+  }
+
+  // ---- the round -------------------------------------------------------------
+
+  private startRound(engine: RTCEngine) {
+    if (this.engine !== engine) return;
+    clearTimeout(this.nextRound);
+    const { signal } = this.abort;
+    this.round(engine, signal)
+      .catch(this.onError)
+      .finally(() => {
+        if (signal.aborted) return;
+        this.nextRound = setTimeout(() => this.startRound(engine), roundEveryMs);
+      });
+  }
+
+  /** Measures every way in turns. A look comes first: the turn it breaks off is done again after it. */
+  private async round(engine: RTCEngine, signal: AbortSignal) {
+    const routes = this.routes({ url: engine.serverUrl!, relay: engine.relayOnly });
+    if (routes.length < 2) return;
+    const startedAt = performance.now();
+    const turns: Route[][] = [];
+    for (let n = 0; n < turnsForEach; n++) {
+      for (let i = 0; i < routes.length; i += roundWays) {
+        turns.push(routes.slice(i, i + roundWays));
+      }
+    }
+    const seen: Measured[] = [];
+    const soFar = (route: Route) => average(seen.filter((m) => sameRoute(m.route, route)));
+    while (turns.length) {
+      while (this.looking) await this.looking;
+      if (signal.aborted) return;
+      const turn = new AbortController();
+      this.turn = turn;
+      const times = { minMs: turnMs, maxMs: turnMs };
+      try {
+        const [ways] = turns;
+        seen.push(...(await measureRoutes(ways, ways[0], engine.accessToken!, times, turn.signal)));
+        turns.shift();
+        this.remember(ways.map(soFar));
+      } catch (error) {
+        if (!turn.signal.aborted) throw error;
+      }
+    }
+    this.tell({
+      event: 'round',
+      tookMs: Math.round(performance.now() - startedAt),
+      measured: routes.map(soFar).map(shown),
+    });
+    await this.leaveTcp(engine, routes.map(soFar), signal);
+  }
+
+  /** The one case in which the round moves: nobody notices, and UDP does not wait for what is lost. */
+  private async leaveTcp(engine: RTCEngine, all: Measured[], signal: AbortSignal) {
+    if (!(await engine.usesTcp())) return;
+    while (this.looking) await this.looking;
+    if (signal.aborted || this.engine !== engine || engine.isBroken) return;
+    if (this.changed && performance.now() - this.changed.at < settleMs) return; // has just been moved
+    const best = cleanUdp(this.adjust(all), { url: engine.serverUrl! });
+    if (!best) return;
+    this.tell({ event: 'over UDP', to: shown(best) });
+    this.changeTo(engine, best.route);
+  }
+
+  private changeTo(engine: RTCEngine, to: Route) {
+    this.last = undefined;
+    this.changed = { to, at: performance.now() };
+    engine.changeWay(to.relay);
+  }
+
   // ---- the look --------------------------------------------------------------
 
   /** Every server straight and through the relays, the present way first. */
@@ -276,45 +431,59 @@ export class RouteKeeper {
     engine: RTCEngine,
     why: string,
     signal: AbortSignal,
-    seen?: LossSeen,
+    seen: LossSeen,
     minMs?: number,
   ) {
     const current: Route = { url: engine.serverUrl!, relay: engine.relayOnly };
-    const routes = this.routes(current);
-    if (routes.length < 2) return;
+    const others = this.routes(current).slice(1);
+    const order = orderRoutes(others, this.adjust(this.measured), current);
     const startedAt = performance.now();
-    const all = await measureRoutes(
-      routes,
-      current,
-      engine.accessToken!,
-      {
-        minMs: minMs ?? lookForMs(seen!.loss, shortestMeasureMs, longestMeasureMs),
-        adjust: this.adjust,
-      },
-      signal,
-    );
-    if (this.engine !== engine || engine.serverUrl !== current.url) return;
-    if (engine.relayOnly !== current.relay || engine.isBroken) return; // it was about another way
-    this.measured = all;
-    const best = betterRoute(all, current);
+    let own: Measured | undefined;
+    let best: Measured | undefined;
+    const measured: Measured[] = [];
+    // the present way takes part each time: only what is measured at the same moment can be compared
+    while (order.length && !best) {
+      const ways = [current, ...order.splice(0, lookWays)];
+      const { loss } = own ? { loss: lossOf(own) } : seen;
+      const all = await measureRoutes(
+        ways,
+        current,
+        engine.accessToken!,
+        {
+          minMs: minMs ?? lookForMs(loss, shortestMeasureMs, longestMeasureMs),
+          adjust: this.adjust,
+        },
+        signal,
+      );
+      if (this.engine !== engine || engine.serverUrl !== current.url) return;
+      if (engine.relayOnly !== current.relay || engine.isBroken) return; // it was about another way
+      this.remember(all);
+      measured.push(...all);
+      [own] = all;
+      // the call may be on TCP where a new connection gets UDP: the same way anew
+      best = betterRoute(all, current) ?? (this.tcp ? cleanUdp(all, current) : undefined);
+      if (!own.tcp && lossOf(own) < lossStep) break; // nothing can be clearly better
+    }
+    if (!own) return;
     this.tell({
       event: best ? 'better way' : 'stay',
       why,
       seen,
-      to: best && round(best),
+      ...(this.tcp ? { tcp: true } : {}),
+      to: best && shown(best),
       tookMs: Math.round(performance.now() - startedAt),
-      measured: all.map(round),
+      measured: measured.map(shown),
     });
     if (!best) {
-      const own = { loss: lossOf(all[0]), packets: all[0].packets };
-      this.last = { startedAt, ...(seen && seen.loss > own.loss ? seen : own) };
+      const now = seenOn(own);
+      this.last = { endedAt: performance.now(), ...(seen.loss > now.loss ? seen : now) };
       return;
     }
-    this.last = undefined;
-    this.changed = { to: best.route, at: performance.now() };
     if (best.route.url === current.url) {
-      engine.changeWay(best.route.relay);
+      this.changeTo(engine, best.route);
     } else {
+      this.last = undefined;
+      this.changed = { to: best.route, at: performance.now() };
       this.leaving = true;
       await engine.joinElsewhere(best.route.url, best.route.relay);
     }
@@ -323,12 +492,14 @@ export class RouteKeeper {
   // ---- the server is gone ----------------------------------------------------
 
   private onResuming = (planned?: boolean) => {
+    this.newConnection();
     if (planned || !this.engine) return;
     this.leaveServer(this.engine, 'the connection broke').catch(this.onError);
   };
 
   private onRestarting = () => {
-    this.abortLook(); // it is about the way that is left
+    this.abortAll(); // it is about the way that is left
+    this.newConnection();
     this.reports = [];
     this.last = undefined;
     if (this.leaving) {

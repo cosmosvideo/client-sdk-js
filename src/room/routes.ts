@@ -1,5 +1,6 @@
 // MESH: everything in this file is ours. Finds the best way to the group of servers: light packets
-// go to every server on every way at the same time, without media and without joining the room.
+// go to some servers on some ways at the same time, without media and without joining the room.
+import { Lateness, usesTcp } from './Lateness';
 
 /** One way to the room: a server, straight or through a TURN. */
 export interface Route {
@@ -17,16 +18,17 @@ export interface Measured {
   lossUp: number;
   lossDown: number;
   rttMs: number;
-  /** the packets go over TCP: what is lost comes late instead */
+  /** the packets go over TCP: "loss" is the share that came late, there and back together */
   tcp?: boolean;
+  /** late packets come in runs: as if there were only that many to judge by */
+  proof?: number;
 }
 
 const everyMs = 20;
-/** more ways at once would crowd a narrow line: they start slower, and the best of them go on */
-const waysAtOnce = 6;
-const firstLookMs = 3000;
 /** loss is compared in steps of 0.5 points; within one the own server comes first, then the shorter round trip */
 export const lossStep = 0.005;
+/** a way that loses no more than that is clean */
+const cleanLoss = 0.01;
 /** ways with a longer round trip do not take part, unless fewer than two are left */
 const rttLimitMs = 500;
 /** a way that has been silent for that long does not work */
@@ -66,6 +68,36 @@ export function rankRoutes(all: Measured[], current: Route): Measured[] {
   );
 }
 
+/** The order in which to try ways, by what was measured before. An unknown way may be a clean one. */
+export function orderRoutes(routes: Route[], measured: Measured[], current: Route): Route[] {
+  const all = routes.map((route) => {
+    const m = measured.find((x) => sameRoute(x.route, route));
+    const works = !m || m.packets >= minPackets;
+    return {
+      route,
+      class: !works ? 3 : m?.tcp ? 2 : m && m.rttMs > rttLimitMs ? 1 : 0,
+      step: m ? Math.round(lossOf(m) / lossStep) : 0,
+      away: Number(route.url !== current.url),
+      rttMs: Math.min(m?.rttMs ?? Infinity, Number.MAX_VALUE),
+    };
+  });
+  all.sort((a, b) => a.class - b.class || a.step - b.step || a.away - b.away || a.rttMs - b.rttMs);
+  return all.map((a) => a.route);
+}
+
+/** Several measurements of one way. A time in which it did not work counts as 100 % lost. */
+export function average(all: Measured[]): Measured {
+  const mean = (of: (m: Measured) => number) => all.reduce((sum, m) => sum + of(m), 0) / all.length;
+  return {
+    route: all[0].route,
+    packets: all.reduce((sum, m) => sum + m.packets, 0),
+    lossUp: mean((m) => m.lossUp),
+    lossDown: mean((m) => m.lossDown),
+    rttMs: Math.min(...all.map((m) => m.rttMs)),
+    tcp: all.some((m) => m.tcp),
+  };
+}
+
 /** Whether `more` is above `less` by more than chance: three times the spread of the difference. */
 export function isMore(more: LossSeen, less: LossSeen) {
   const spread = (l: LossSeen) => (l.packets ? (l.loss * (1 - l.loss)) / l.packets : 0);
@@ -77,10 +109,22 @@ export interface LossSeen {
   packets: number;
 }
 
+export const seenOn = (m: Measured): LossSeen => ({
+  loss: lossOf(m),
+  packets: m.proof ?? m.packets,
+});
+
 /** How much less one way loses than another, 0 when it may be chance. */
 function gain(now: Measured, best: Measured) {
-  const seen = (m: Measured) => ({ loss: lossOf(m), packets: m.packets });
-  return isMore(seen(now), seen(best)) ? lossOf(now) - lossOf(best) : 0;
+  return isMore(seenOn(now), seenOn(best)) ? lossOf(now) - lossOf(best) : 0;
+}
+
+/** The best way to the own server that is clean and goes over UDP: for who is on TCP. */
+export function cleanUdp(all: Measured[], current: Route): Measured | undefined {
+  const clean = all.filter(
+    (m) => m.route.url === current.url && !m.tcp && lossOf(m) <= cleanLoss && m.rttMs <= rttLimitMs,
+  );
+  return rankRoutes(clean, current)[0];
 }
 
 /** The way to change to, or nothing when the present one is no worse. */
@@ -100,7 +144,10 @@ export interface MeasureOptions {
   adjust?: (all: Measured[]) => Measured[];
 }
 
-/** Measures all ways side by side. `current` has to be one of them, or the answer means nothing. */
+/**
+ * Measures these ways side by side, about 40 kbit/s for each: a few at a time, or a narrow line gets
+ * crowded. To choose by the answer, `current` has to be one of them.
+ */
 export async function measureRoutes(
   routes: Route[],
   current: Route,
@@ -109,9 +156,7 @@ export async function measureRoutes(
   signal?: AbortSignal,
 ): Promise<Measured[]> {
   const { minMs = shortestMeasureMs, maxMs = longestMeasureMs, adjust = (all) => all } = options;
-  const pace = Math.max(1, routes.length / waysAtOnce) * everyMs;
-  const streams = routes.map((route) => new Stream(route, token, pace));
-  let chosen = pace === everyMs;
+  const streams = routes.map((route) => new Stream(route, token));
   const started = performance.now();
   try {
     for (;;) {
@@ -119,18 +164,6 @@ export async function measureRoutes(
       signal?.throwIfAborted();
       const all = adjust(streams.map((s) => s.measured()));
       const time = performance.now() - started;
-      if (!chosen && time >= firstLookMs) {
-        chosen = true;
-        const best = [...all].sort((a, b) => lossOf(a) - lossOf(b) || a.rttMs - b.rttMs);
-        const stay = [
-          ...best.filter((m) => sameRoute(m.route, current)),
-          ...best.filter((m) => !sameRoute(m.route, current) && m.rttMs <= rttLimitMs),
-          ...best.filter((m) => !sameRoute(m.route, current) && m.rttMs > rttLimitMs),
-        ].slice(0, waysAtOnce);
-        streams.forEach((stream, i) =>
-          stay.includes(all[i]) ? stream.setPace(everyMs) : stream.close(),
-        );
-      }
       if (time >= maxMs || (time >= minMs && isClear(all, current))) return all;
     }
   } finally {
@@ -138,12 +171,18 @@ export async function measureRoutes(
   }
 }
 
-/** More packets would not change the answer: nothing to win, or a lead of two steps. */
+/**
+ * More packets would hardly change the answer: nothing to win, a lead of two steps, or no way that loses
+ * even half as little. What is missed that way is found by the next look, which takes its full time.
+ */
 function isClear(all: Measured[], current: Route) {
   const now = all.find((m) => sameRoute(m.route, current));
   const [best] = rankRoutes(all, current);
   if (!now || !best) return false;
-  return lossOf(now) < lossStep / 2 || gain(now, best) >= 2 * lossStep;
+  if (now.tcp) return !best.tcp || gain(now, best) >= 2 * lossStep; // a clean moment proves nothing
+  if (lossOf(now) < lossStep / 2 || gain(now, best) >= 2 * lossStep) return true;
+  if (all.some((m) => m.packets > 0 && m.packets < minPackets)) return false; // opened late
+  return lossOf(best) > lossOf(now) / 2;
 }
 
 /** The first server to answer. */
@@ -197,10 +236,11 @@ class Stream {
 
   private tcp = false;
 
+  private lateness = new Lateness(everyMs);
+
   constructor(
     private route: Route,
     token: string,
-    private pace: number,
   ) {
     this.pc = new RTCPeerConnection(
       route.relay
@@ -216,7 +256,7 @@ class Stream {
     this.channel.binaryType = 'arraybuffer';
     this.channel.onopen = () => {
       this.startedAt = performance.now();
-      this.timer = setInterval(() => this.send(), everyMs); // it sends what is due by its pace
+      this.timer = setInterval(() => this.send(), everyMs);
     };
     this.channel.onmessage = (e) => this.onAnswer(new DataView(e.data as ArrayBuffer));
     this.open(token).catch(() => {}); // a way that does not work has no packets
@@ -234,33 +274,24 @@ class Stream {
     await this.pc.setRemoteDescription(await res.json());
   }
 
-  setPace(ms: number) {
-    this.pace = ms;
-    this.startedAt = performance.now() - this.sent * ms;
-  }
-
   private send() {
+    this.lateness.tick();
     // timers of a page in the background come late: what is due goes out, but not in a big burst
-    const due = Math.floor((performance.now() - this.startedAt) / this.pace) + 1;
+    const due = Math.floor((performance.now() - this.startedAt) / everyMs) + 1;
     for (let i = 0; i < 5 && this.sent < due; i++) {
       if (this.channel.readyState !== 'open') return;
       const packet = new DataView(new ArrayBuffer(12));
+      this.lateness.sent(this.sent);
       packet.setUint32(0, this.sent++);
       packet.setFloat64(4, performance.now());
       this.channel.send(packet.buffer as ArrayBuffer);
     }
-    if (this.sent < due - 5) this.startedAt = performance.now() - this.sent * this.pace;
+    if (this.sent < due - 5) this.startedAt = performance.now() - this.sent * everyMs;
   }
 
   /** The browser may change to another pair later, so this is asked again and again. */
   private async lookAtTransport() {
-    const stats = await this.pc.getStats();
-    let pairId: string | undefined;
-    stats.forEach((s) => {
-      if (s.type === 'transport') pairId = s.selectedCandidatePairId;
-    });
-    const local = pairId && stats.get(stats.get(pairId)?.localCandidateId);
-    if (local) this.tcp = (local.relayProtocol ?? local.protocol) !== 'udp';
+    this.tcp = usesTcp(await this.pc.getStats()) ?? this.tcp;
   }
 
   private onAnswer(answer: DataView) {
@@ -269,6 +300,7 @@ class Stream {
     this.answers++;
     this.answeredAt = now;
     this.rtts.push(now - answer.getFloat64(4));
+    this.lateness.answered(answer.getUint32(0));
     const came = answer.getUint32(12);
     if (came > this.last.came) this.last = { number: answer.getUint32(0), came };
   }
@@ -283,13 +315,27 @@ class Stream {
     if (!answers || performance.now() - this.answeredAt > silentMs) return none;
     const went = Math.max(last.number + 1, last.came);
     const rtts = [...this.rtts].sort((a, b) => a - b);
+    const rttMs = rtts[Math.floor(rtts.length / 2)];
+    if (this.tcp) {
+      const late = this.lateness.seen();
+      if (!late) return none;
+      const { loss, packets, count } = late;
+      return {
+        route,
+        packets: count,
+        lossUp: loss,
+        lossDown: loss,
+        rttMs,
+        tcp: true,
+        proof: packets,
+      };
+    }
     return {
       route,
       packets: went,
       lossUp: 1 - last.came / went,
       lossDown: Math.max(0, 1 - answers / last.came),
-      rttMs: rtts[Math.floor(rtts.length / 2)],
-      tcp: this.tcp,
+      rttMs,
     };
   }
 
