@@ -9,7 +9,6 @@ import * as routes from './routes';
 import type { Measured, Route } from './routes';
 
 const cloudflare = { urls: 'turn:cf.test:3478' };
-const ownTurn = { urls: 'turn:us.test:3478' };
 
 /** a room on `wss://eu.test`; `world` says what each way loses */
 function setup(given: Partial<ServerList> = {}) {
@@ -124,34 +123,31 @@ describe('RouteKeeper', () => {
   });
 
   it('measures every way in turns after the first connection and every 30 min, and moves nobody', async () => {
-    const s = setup({ ownRelays: [ownTurn] });
+    const s = setup();
     s.world['eu|'] = 0.03;
     s.engine.emit(EngineEvent.Connected);
-    await s.call(65, 0);
-    // another server is not reached through our own TURN: who gets there well gets to eu through it
+    await s.call(50, 0);
     const one = [
       ['eu|', 'eu|turn:cf.test:3478'],
-      ['eu|turn:us.test:3478', 'us|'],
-      ['us|turn:cf.test:3478', 'ap|'],
-      ['ap|turn:cf.test:3478'],
+      ['us|', 'us|turn:cf.test:3478'],
+      ['ap|', 'ap|turn:cf.test:3478'],
     ];
     expect(s.turns.map((t) => t.ways)).toEqual([...one, ...one, ...one]);
     expect(s.events()).toEqual(['round']);
     await s.call(29 * 60, 0);
-    expect(s.turns).toHaveLength(12);
+    expect(s.turns).toHaveLength(9);
     await s.call(120, 0);
-    expect(s.turns).toHaveLength(24);
+    expect(s.turns).toHaveLength(18);
     expect(s.looks).toHaveLength(0);
     expect(s.engine.changeWay).not.toHaveBeenCalled();
     expect(s.engine.carryTo).not.toHaveBeenCalled();
   });
 
   it('begins with the ways that were clean in the round, three at a time', async () => {
-    const s = setup({ ownRelays: [ownTurn] });
-    Object.assign(s.world, { 'eu|turn:cf.test:3478': 0.05, 'eu|turn:us.test:3478': 0.05 });
-    Object.assign(s.world, { 'us|': 0.05 });
+    const s = setup();
+    Object.assign(s.world, { 'eu|turn:cf.test:3478': 0.05, 'us|': 0.05 });
     s.engine.emit(EngineEvent.Connected);
-    await s.call(65, 0);
+    await s.call(50, 0);
     // since then everything but one way has become bad
     for (const way of ['eu|', 'us|turn:cf.test:3478', 'ap|', 'ap|turn:cf.test:3478']) {
       s.world[way] = 0.1;
@@ -160,7 +156,7 @@ describe('RouteKeeper', () => {
     await s.call(25, 0.1);
     expect(s.looks.map((l) => l.ways)).toEqual([
       ['eu|', 'us|turn:cf.test:3478', 'ap|', 'ap|turn:cf.test:3478'],
-      ['eu|', 'eu|turn:cf.test:3478', 'eu|turn:us.test:3478', 'us|'],
+      ['eu|', 'eu|turn:cf.test:3478', 'us|'],
     ]);
     expect(s.engine.carryTo).toHaveBeenCalledWith('wss://us.test', undefined);
   });

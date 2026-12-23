@@ -132,10 +132,8 @@ export interface InternalRoomOptions {
 export interface ServerList {
   /** addresses as for `connect()` */
   urls: string[];
-  /** TURN servers outside, a way to every server */
+  /** TURN servers that are not on the servers of the room, a way to every server */
   relays?: RTCIceServer[];
-  /** TURN on the servers themselves: a way to the present server through another one */
-  ownRelays?: RTCIceServer[];
   /** ms between two searches while the line loses and no way is better, 60 000 by default */
   repeatMs?: number;
   /** what the SDK has measured and decided, for the logs of the app */

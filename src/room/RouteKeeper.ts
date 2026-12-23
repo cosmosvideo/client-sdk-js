@@ -434,12 +434,10 @@ export class RouteKeeper {
 
   /** Every server straight and through the relays, the present way first. */
   private routes(current: Route): Route[] {
-    const { urls, relays = [], ownRelays = [] } = this.list;
+    const { urls, relays = [] } = this.list;
     const all: Route[] = [current];
     for (const url of urls) {
-      // who gets to the machine of another server well gets to the own server through it, unnoticed
-      const through = url === current.url ? [...relays, ...ownRelays] : relays;
-      const ways: Route[] = [{ url }, ...through.map((relay) => ({ url, relay }))];
+      const ways: Route[] = [{ url }, ...relays.map((relay) => ({ url, relay }))];
       all.push(...ways.filter((way) => !sameRoute(way, current)));
     }
     return all;
