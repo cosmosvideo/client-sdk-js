@@ -753,6 +753,9 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
 
   private readonly pendingInitialTrackSubscriptions = new Map<string, PreparedPublicationState>();
 
+  /** SIDs of the local tracks whose first subscription the app has been told of */
+  private readonly toldSubscribed = new Set<string>();
+
   /**
    * Reserves a sender for a publication whose media is not attached yet, in any room state. A
    * reservation made before the JOIN offer is built goes into the JOIN. A later one is registered
@@ -1861,6 +1864,9 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
   }
 
   private emitLocalTrackSubscribed(trackPublication: LocalTrackPublication) {
+    // once per track: a server that takes the session over tells it again
+    if (this.toldSubscribed.has(trackPublication.trackSid)) return;
+    this.toldSubscribed.add(trackPublication.trackSid);
     this.localParticipant.emit(ParticipantEvent.LocalTrackSubscribed, trackPublication);
     this.emitWhenConnected(RoomEvent.LocalTrackSubscribed, trackPublication, this.localParticipant);
   }
@@ -1938,6 +1944,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
 
   private handleDisconnect(shouldStopTracks = true, reason?: DisconnectReason) {
     this.pendingInitialTrackSubscriptions.clear();
+    this.toldSubscribed.clear();
     for (const prepared of this.preparedPublications) prepared.disconnected();
 
     this.clearConnectionReconcile();

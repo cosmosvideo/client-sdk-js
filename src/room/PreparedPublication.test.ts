@@ -248,6 +248,24 @@ describe('prepared publication lifecycle', () => {
       vi.useRealTimers();
     },
   );
+  it('tells the first subscription of a track once, also when another server repeats it', async () => {
+    const room = new Room();
+    const internals = room as unknown as { setupLocalParticipantEvents(): void };
+    internals.setupLocalParticipantEvents();
+    const subscribed = vi.fn();
+    room.localParticipant.on(ParticipantEvent.LocalTrackSubscribed, subscribed);
+    for (const sid of ['one', 'two']) {
+      room.localParticipant.trackPublications.set(
+        sid,
+        new LocalTrackPublication(Track.Kind.Audio, new TrackInfo({ sid })),
+      );
+    }
+    for (const sid of ['one', 'one', 'two', 'one', 'two']) {
+      room.engine.emit(EngineEvent.LocalTrackSubscribed, sid);
+    }
+    expect(subscribed.mock.calls.map(([pub]) => pub.trackSid)).toEqual(['one', 'two']);
+    await room.dispose();
+  });
   it('keeps unrelated subscription deferral bounded while capture is pending', async () => {
     vi.useFakeTimers();
     const room = new Room();
