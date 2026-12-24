@@ -16,9 +16,10 @@ export interface DataPacketItem {
 
 /**
  * MESH: a packet that has left the channel may still be lost with the server, so it is kept that long
- * for the replay on another one. Receivers drop what they have already.
+ * for the replay on another one. Receivers drop what they have already. Longer than it takes to notice
+ * that a server is dead (HeldSocket: 3 s of silence, looked at once a second).
  */
-const keepSentMs = 3000;
+const keepSentMs = 6000;
 
 export class DataPacketBuffer {
   private buffer: DataPacketItem[] = [];

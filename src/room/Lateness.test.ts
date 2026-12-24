@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Lateness, usesTcp } from './Lateness';
+import { Lateness, heardMs, usesTcp } from './Lateness';
 
 /** sends every 100 ms; `rtt` says how long each packet takes, nothing: it never comes back */
 function run(late: Lateness, count: number, rtt: (n: number) => number | undefined) {
@@ -82,5 +82,20 @@ describe('usesTcp', () => {
     expect(usesTcp(stats({ protocol: 'udp', relayProtocol: 'tls' }))).toBe(true);
     expect(usesTcp(stats({ protocol: 'udp', relayProtocol: 'udp' }))).toBe(false);
     expect(usesTcp(new Map() as unknown as RTCStatsReport)).toBe(undefined);
+  });
+});
+
+describe('heardMs', () => {
+  const stats = (pair: object) =>
+    new Map<string, any>([
+      ['T', { type: 'transport', selectedCandidatePairId: 'P' }],
+      ['P', { type: 'candidate-pair', timestamp: 10_000, ...pair }],
+    ]) as unknown as RTCStatsReport;
+
+  it('says how long ago anything came, if the browser knows', () => {
+    expect(heardMs(stats({ lastPacketReceivedTimestamp: 9_400 }))).toBe(600);
+    expect(heardMs(stats({ lastPacketReceivedTimestamp: 10_002 }))).toBe(0);
+    expect(heardMs(stats({}))).toBeUndefined();
+    expect(heardMs(new Map() as unknown as RTCStatsReport)).toBeUndefined();
   });
 });

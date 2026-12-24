@@ -22,7 +22,24 @@ export interface Measured {
   tcp?: boolean;
   /** late packets come in runs: as if there were only that many to judge by */
   proof?: number;
+  /** the server had no room for one more measurement: this says nothing about the way */
+  refused?: boolean;
+  /** packets lost in a row: a short break of the line looks like loss on every way at once */
+  breaks?: Break[];
 }
+
+/** Three or more packets in a row that did not make it. */
+export interface Break {
+  /** Date.now() when the first packet after it came */
+  at: number;
+  silentMs: number;
+  /** on the way to the server */
+  up: number;
+  /** answers on the way back */
+  down: number;
+}
+
+const breakFrom = 3;
 
 const everyMs = 20;
 /** loss is compared in steps of 0.5 points; within one the own server comes first, then the shorter round trip */
@@ -85,8 +102,10 @@ export function orderRoutes(routes: Route[], measured: Measured[], current: Rout
   return all.map((a) => a.route);
 }
 
-/** Several measurements of one way. A time in which it did not work counts as 100 % lost. */
-export function average(all: Measured[]): Measured {
+/** Several measurements of one way. A time in which it did not work counts as 100 % lost, a refused one not at all. */
+export function average(turns: Measured[]): Measured {
+  const answered = turns.filter((m) => !m.refused);
+  const all = answered.length ? answered : turns;
   const mean = (of: (m: Measured) => number) => all.reduce((sum, m) => sum + of(m), 0) / all.length;
   return {
     route: all[0].route,
@@ -95,6 +114,8 @@ export function average(all: Measured[]): Measured {
     lossDown: mean((m) => m.lossDown),
     rttMs: Math.min(...all.map((m) => m.rttMs)),
     tcp: all.some((m) => m.tcp),
+    breaks: ([] as Break[]).concat(...all.map((m) => m.breaks ?? [])),
+    ...(answered.length ? {} : { refused: true }),
   };
 }
 
@@ -132,6 +153,7 @@ export function betterRoute(all: Measured[], current: Route): Measured | undefin
   const [best] = rankRoutes(all, current);
   if (!best || sameRoute(best.route, current)) return undefined;
   const now = all.find((m) => sameRoute(m.route, current));
+  if (now?.refused) return undefined; // nothing to compare with
   if (!now || (now.tcp && !best.tcp)) return best;
   return gain(now, best) >= lossStep ? best : undefined;
 }
@@ -185,26 +207,6 @@ function isClear(all: Measured[], current: Route) {
   return lossOf(best) > lossOf(now) / 2;
 }
 
-/** The first server to answer. */
-export async function firstToAnswer(urls: string[], timeoutMs = 3000): Promise<string | undefined> {
-  const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), timeoutMs);
-  try {
-    return await Promise.any(
-      urls.map(async (url) => {
-        const res = await fetch(httpUrl(url, '/'), { signal: abort.signal, cache: 'no-store' });
-        if (!res.ok) throw new Error(`${res.status}`);
-        return url;
-      }),
-    );
-  } catch {
-    return undefined;
-  } finally {
-    clearTimeout(timer);
-    abort.abort();
-  }
-}
-
 function httpUrl(url: string, path: string) {
   const res = new URL(url.replace(/^ws/, 'http'));
   res.pathname = `${res.pathname.replace(/\/$/, '')}${path}`;
@@ -235,6 +237,8 @@ class Stream {
   private rtts: number[] = [];
 
   private tcp = false;
+
+  private refused = false;
 
   private lateness = new Lateness(everyMs);
 
@@ -270,6 +274,7 @@ class Stream {
       body: JSON.stringify(this.pc.localDescription),
       signal: this.abort.signal,
     });
+    this.refused = res.status === 503;
     if (!res.ok) throw new Error(`${res.status}`);
     await this.pc.setRemoteDescription(await res.json());
   }
@@ -302,7 +307,26 @@ class Stream {
     this.rtts.push(now - answer.getFloat64(4));
     this.lateness.answered(answer.getUint32(0));
     const came = answer.getUint32(12);
+    this.noteBreak(answer.getUint32(0), came, now);
     if (came > this.last.came) this.last = { number: answer.getUint32(0), came };
+  }
+
+  private breaks: Break[] = [];
+
+  private cameAt = 0;
+
+  private noteBreak(number: number, came: number, now: number) {
+    const missing = number - this.last.number - 1;
+    if (this.last.number >= 0 && missing >= breakFrom) {
+      const down = Math.min(missing, Math.max(0, came - this.last.came - 1));
+      this.breaks.push({
+        at: Date.now(),
+        silentMs: Math.round(now - this.cameAt),
+        up: missing - down,
+        down,
+      });
+    }
+    this.cameAt = now;
   }
 
   /** what was known when it was given up */
@@ -311,7 +335,8 @@ class Stream {
   measured(): Measured {
     if (this.final) return this.final;
     const { route, answers, last } = this;
-    const none = { route, packets: 0, lossUp: 1, lossDown: 1, rttMs: Infinity };
+    const none: Measured = { route, packets: 0, lossUp: 1, lossDown: 1, rttMs: Infinity };
+    if (this.refused) return { ...none, refused: true };
     if (!answers || performance.now() - this.answeredAt > silentMs) return none;
     const went = Math.max(last.number + 1, last.came);
     const rtts = [...this.rtts].sort((a, b) => a - b);
@@ -336,6 +361,7 @@ class Stream {
       lossUp: 1 - last.came / went,
       lossDown: Math.max(0, 1 - answers / last.came),
       rttMs,
+      breaks: this.breaks,
     };
   }
 

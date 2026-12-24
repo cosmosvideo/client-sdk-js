@@ -37,7 +37,7 @@ import {
   type SubscriptionResponse,
   SyncState,
   TrackInfo,
-  type TrackPublishedResponse,
+  TrackPublishedResponse,
   TrackUnpublishedResponse,
   Transcription,
   UnpublishDataTrackResponse,
@@ -47,6 +47,7 @@ import {
 import { EventEmitter } from 'events';
 import type { MediaAttributes } from 'sdp-transform';
 import type TypedEventEmitter from 'typed-emitter';
+import type { HeldSocket } from '../api/HeldSocket';
 import type { SignalOptions } from '../api/SignalClient';
 import {
   SignalClient,
@@ -119,8 +120,9 @@ import {
  * heuristic: a far end that went away can keep reporting `connected` for longer than this.
  */
 const iceRestartEvidenceTimeout = 3 * 1000;
-/** MESH: the transports of a session that goes to another server work after about half a second */
-const carryTimeout = 5 * 1000;
+
+/** MESH: another way to the same server has that long to work, the old one carries sound and picture until then */
+const wayTimeout = 10 * 1000;
 const leaveReconnect = 'leave-reconnect';
 
 /**
@@ -201,6 +203,25 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
   /** MESH: it tries to get its connection back @internal */
   get isBroken() {
     return this.pendingReconnect || this.attemptingReconnect;
+  }
+
+  /** MESH @internal */
+  get transportsWork() {
+    return this.pcManager?.currentState === PCTransportState.CONNECTED;
+  }
+
+  /** MESH: how much of the time for the present attempt is left @internal */
+  timeLeft(otherwise: number) {
+    return this.chooser ? Math.max(0, this.deadline - performance.now()) : otherwise;
+  }
+
+  /** MESH */
+  private goTo(choice?: ServerChoice) {
+    if (!choice) throw ConnectionError.serverUnreachable('no server answers');
+    this.url = choice.socket.url;
+    this.relayOnly = choice.relay;
+    this.deadline = performance.now() + choice.timeoutMs;
+    this.client.held = choice;
   }
 
   get serverVersion(): string | undefined {
@@ -352,8 +373,17 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
   /** MESH: the only way to the server when it is not the straight one @internal */
   relayOnly?: RTCIceServer;
 
-  /** MESH: the server is stopping; true: somebody looks for another one @internal */
-  onServerStops?: () => boolean;
+  /** MESH: what the server said last of the relays it offers */
+  private latestIceServers?: JoinResponse | ReconnectResponse;
+
+  /** MESH: says where every attempt goes @internal */
+  chooser?: ServerChooser;
+
+  /** MESH: when the present attempt is given up */
+  private deadline = Infinity;
+
+  /** MESH: the next attempt goes to another server and does not wait */
+  private noWait = false;
 
   /** MESH: what the server says about the own line @internal */
   onLineLoss?: (loss: LineLoss) => void;
@@ -446,6 +476,9 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     this.token = token;
     this.signalOpts = opts;
     this.maxJoinAttempts = opts.maxRetries;
+    const choice = this.chooser?.choose(true, abortSignal); // MESH: goes on while the offer is made
+    if (choice) useV0Path = false;
+    choice?.catch(() => {});
     try {
       this.joinAttempts += 1;
       this.joinStartedAt = performance.now();
@@ -490,8 +523,11 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         this.shouldFailOnV1Path = false;
         throw ConnectionError.serviceNotFound('Simulated v1 path failure', 'v0-rtc');
       }
+      if (choice) {
+        this.goTo(await choice);
+      }
       const joinResponse = await this.client.join(
-        url,
+        this.url,
         token,
         opts,
         abortSignal,
@@ -506,9 +542,12 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       this._isClosed = false;
       this.latestJoinResponse = joinResponse;
       this.participantSid = joinResponse.participant?.sid;
+      this.toldServer = this.url; // MESH
+      this.announced.forEach(({ sent }, cid) => sent && this.announced.delete(cid)); // a new session
 
       this.subscriberPrimary = joinResponse.subscriberPrimary;
       if (sendOfferWithJoin) {
+        this.latestIceServers = joinResponse; // MESH
         this.pcManager?.updateConfiguration(this.makeRTCConfiguration(joinResponse));
         if (this.dataChannels.publisherChannelsNegotiated && !this.useNegotiatedDataChannels()) {
           // The SCTP section is already in the offer, so in-band channels can be opened on it
@@ -600,6 +639,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
    * having given up on reconnecting.
    */
   async close(reason?: string) {
+    this.endWayChange(); // MESH
     this.reconnectAbortController?.abort();
     this.reconnectAbortController = undefined;
     this.restartAttemptController?.abort();
@@ -828,7 +868,43 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
 
   addTrack(req: AddTrackRequest): Promise<TrackInfo> {
     const accepted = this.waitForTrackPublished(req);
+    if (this.chooser && !req.sid) {
+      // MESH
+      const announced: AnnouncedTrack = { req, sent: !this.client.holdsRequests };
+      this.announced.set(req.cid, announced);
+      accepted.then(
+        (info) => {
+          announced.info = info;
+        },
+        () => this.announced.delete(req.cid),
+      );
+    }
     this.client.sendAddTrack(req);
+    return accepted;
+  }
+
+  /** MESH: tracks the server has heard of that are no publications yet: another server has to hear of them too */
+  private announced = new Map<string, AnnouncedTrack>();
+
+  /** MESH: the server that knows the tracks */
+  private toldServer?: string;
+
+  /** MESH: from now on the publication tells of the track @internal */
+  trackPublished(sid: string) {
+    for (const [cid, { info }] of this.announced) {
+      if (info?.sid === sid) this.announced.delete(cid);
+    }
+  }
+
+  /** MESH: what another server has to hear of these tracks; for the own one, nothing */
+  private tellAnnounced(): TrackPublishedResponse[] {
+    if (this.toldServer === this.url) return [];
+    this.toldServer = this.url;
+    const accepted: TrackPublishedResponse[] = [];
+    for (const [cid, { req, info, sent }] of this.announced) {
+      if (info) accepted.push(new TrackPublishedResponse({ cid, track: info }));
+      else if (sent) this.client.sendAddTrack(req); // its answer will not come any more
+    }
     return accepted;
   }
 
@@ -871,6 +947,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
    * @returns
    */
   removeTrack(sender: RTCRtpSender): boolean {
+    if (sender.track) this.announced.delete(sender.track.id); // MESH
     if (sender.track && this.pendingTrackResolvers[sender.track.id]) {
       const { reject } = this.pendingTrackResolvers[sender.track.id];
       if (reject) {
@@ -918,6 +995,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       });
     } else {
       this.participantSid = joinResponse.participant?.sid;
+      this.latestIceServers = joinResponse; // MESH
       const rtcConfig = this.makeRTCConfiguration(joinResponse);
       this.pcManager = new PCTransportManager(
         useSinglePeerConnection
@@ -1155,8 +1233,11 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         this.log.debug('updating regions');
         this.emit(EngineEvent.ServerRegionsReported, leave.regions);
       }
-      if (leave.reason === DisconnectReason.SERVER_SHUTDOWN && this.onServerStops?.()) {
-        return; // MESH
+      if (leave.reason === DisconnectReason.SERVER_SHUTDOWN && this.chooser) {
+        // MESH: it is still there for a while. An attempt to connect to it goes on elsewhere at once
+        if (this.resumeWait) this.resumeWait.abort();
+        else this.chooser.serverStops();
+        return;
       }
       switch (leave.action) {
         case LeaveRequest_Action.DISCONNECT:
@@ -1664,6 +1745,10 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       // MESH: the wait spreads out clients that lost their server together; a move is one client
       delay = 0;
     }
+    if (this.noWait || (this.chooser && this.reconnectAttempts === 0)) {
+      delay = 0; // MESH: there are other servers
+    }
+    this.noWait = false;
 
     this.log.debug(`reconnecting in ${delay}ms`);
 
@@ -1746,35 +1831,60 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     this.handleDisconnect('reconcile', reason);
   }
 
-  /** MESH: another way to the same server, without a break. @internal */
-  changeWay(relay?: RTCIceServer) {
-    this.relayOnly = relay;
+  /** MESH: goes to where the chooser says, while the present connection still works. @internal */
+  move() {
     this.plannedMove = true;
     this.handleDisconnect(leaveReconnect);
   }
 
-  /** MESH: where the session was before it was taken along to another server, until it works there */
-  private carriedFrom?: string;
-
-  /** MESH: the session could not be taken along, a full reconnect to the server before follows. @internal */
-  onCarryFailed?: () => void;
+  /** MESH: the change that goes on, and the way that worked before it */
+  private wayChange?: { before?: RTCIceServer; broken: AbortController };
 
   /**
-   * MESH: goes to another server and takes the session along: the peer connection, the tracks and
-   * their IDs stay. A server that does not take it asks for a full reconnect. @internal
+   * MESH: takes another way to the same server. The signal connection stays, and the old way carries sound and
+   * picture until the new one does. Resolves to whether it does, else the old way is taken again; to undefined
+   * when the connection broke meanwhile. @internal
    */
-  async carryTo(url: string, relay?: RTCIceServer) {
-    this.carriedFrom ??= this.url;
-    this.url = url;
-    this.reconnectAttempts = 0;
-    this.clearReconnectTimeout();
-    if (this.attemptingReconnect) {
-      this.reconnectAbortController?.abort();
-      this.resumeWait?.abort();
-      await this.client.close(); // an attempt that waits for the dead server ends with it
-      while (this.attemptingReconnect) await sleep(10);
+  async changeWay(relay: RTCIceServer | undefined): Promise<boolean | undefined> {
+    if (this._isClosed || this.isBroken || this.wayChange || !this.pcManager) return undefined;
+    const change = { before: this.relayOnly, broken: new AbortController() };
+    const broken = change.broken.signal;
+    this.wayChange = change;
+    try {
+      const works = await this.restartIceOver(relay, broken);
+      if (works === false) await this.restartIceOver(change.before, broken);
+      return broken.aborted ? undefined : works;
+    } finally {
+      if (this.wayChange === change) this.wayChange = undefined;
     }
-    this.changeWay(relay);
+  }
+
+  /** MESH */
+  private async restartIceOver(relay: RTCIceServer | undefined, broken: AbortSignal) {
+    const { pcManager } = this;
+    const before = await pcManager!.getIceSessions();
+    await pcManager!.publisher.waitForAnswer(1000); // of an offer sent just before
+    if (broken.aborted) return undefined;
+    this.relayOnly = relay;
+    pcManager!.updateConfiguration(this.makeRTCConfiguration(this.latestIceServers));
+    await pcManager!.triggerIceRestart();
+    if (broken.aborted) return undefined;
+    const ended = await Promise.race([
+      pcManager!.waitForIceRestart(before, wayTimeout).then(({ publisher }) => publisher),
+      new Promise<'broken'>((resolve) =>
+        broken.addEventListener('abort', () => resolve('broken'), { once: true }),
+      ),
+    ]);
+    this.log.debug('ICE restart over another way ended', { ended });
+    return broken.aborted ? undefined : ended !== 'timeout';
+  }
+
+  /** MESH: the connection broke while it changed its way: the one before is the one that is known to work */
+  private endWayChange() {
+    if (!this.wayChange) return;
+    this.relayOnly = this.wayChange.before;
+    this.wayChange.broken.abort();
+    this.wayChange = undefined;
   }
 
   /** MESH: ends the wait for the transports of a resume */
@@ -1833,6 +1943,11 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     return this.pcManager?.usesTcp();
   }
 
+  /** MESH: ms since anything came over the media connection @internal */
+  async heardMs() {
+    return this.pcManager?.heardMs();
+  }
+
   /** MESH: the server sends it back over the same connection. @internal */
   ping(number: number) {
     const payload = new Uint8Array(4);
@@ -1853,6 +1968,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       return;
     }
 
+    this.endWayChange(); // MESH
     // A pending Lost-quality countdown belongs to the session we're now leaving; cancel it so
     // it can't fire against the reconnected session before the server has evaluated it. (A resume
     // keeps the peer connections, so cleanupPeerConnections wouldn't cover this path.)
@@ -1882,7 +1998,6 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     try {
       this.attemptingReconnect = true;
       if (fullReconnect) {
-        this.carriedFrom = undefined; // MESH: the server did not take the session
         await this.restartConnection(abortController.signal);
       } else {
         await this.resumeConnection(abortController.signal, reason, planned);
@@ -1892,7 +2007,6 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         return;
       }
       this.clearPendingReconnect();
-      this.carriedFrom = undefined; // MESH
       succeeded = true;
     } catch (e) {
       if (abortController.signal.aborted) {
@@ -1905,15 +2019,10 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
         this.log.debug('received unrecoverable error', { error: e });
         // unrecoverable
         recoverable = false;
-      } else if (this.carriedFrom) {
-        // MESH: the browser has given up the old transports already, so the session cannot go on there
-        this.log.warn('the session could not be taken along', { to: this.url, error: e });
-        this.url = this.carriedFrom;
-        this.carriedFrom = undefined;
-        this.onCarryFailed?.();
-        this.fullReconnectOnNext = true;
-        this.plannedMove = true; // no random wait
-        this.reconnectAttempts = 0;
+      } else if (this.chooser) {
+        const next = this.chooser.failed(e, fullReconnect); // MESH
+        this.fullReconnectOnNext ||= next.full;
+        this.noWait = next.now;
       } else if (fullReconnect || !(e instanceof SignalReconnectError)) {
         // a failed full reconnect stays a full reconnect; a failed resume can only be
         // resumed again for a signal-level error, otherwise it escalates
@@ -2091,9 +2200,18 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       this.log.info('resume cancelled after the ICE session snapshot');
       return;
     }
-    this.pcManager.publisher.offersHeld = true; // MESH
     let res: ReconnectResponse | undefined;
     try {
+      if (this.chooser) {
+        // MESH: on a planned move the present connection works until a server is found
+        this.pcManager.publisher.offersHeld = !planned;
+        this.goTo(await this.chooser.choose(false, abortSignal));
+        if (abortSignal.aborted) return;
+      }
+      this.pcManager.publisher.offersHeld = true; // MESH
+      if (this.toldServer && this.toldServer !== this.url) {
+        await this.pcManager.publisher.withdrawOffer(); // MESH
+      }
       this.setupSignalClientCallbacks();
       res = await this.client.reconnect(this.url, this.token, this.participantSid, reason, planned);
     } catch (error) {
@@ -2110,6 +2228,8 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       }
       throw new SignalReconnectError(message);
     }
+    const carried = !!this.toldServer && this.toldServer !== this.url; // MESH
+    this.resumeWait = new AbortController(); // MESH
     if (planned) {
       this.clearReconnectTimeout(); // MESH: events of the room do not wait for the transports
     }
@@ -2117,37 +2237,36 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     // MESH: before the ICE restart. Its offer has the tracks published meanwhile, and the server has to
     // know them first. A mute does not wait for the transports either.
     this.client.setReconnected();
-
-    if (res) {
-      const rtcConfig = this.makeRTCConfiguration(res);
-      this.pcManager.updateConfiguration(rtcConfig);
-      if (this.latestJoinResponse) {
-        this.latestJoinResponse.serverInfo = res.serverInfo;
-      }
-    } else {
-      this.log.warn('Did not receive reconnect response');
-    }
-
-    if (this.shouldFailNext) {
-      this.shouldFailNext = false;
-      throw new Error('simulated failure');
-    }
-
-    if (planned) {
-      await this.pcManager.publisher.waitForAnswer(1000); // MESH: of an offer sent just before
-    }
-    await this.pcManager.triggerIceRestart();
+    this.announced.forEach((a) => {
+      a.sent = true;
+    });
 
     // MESH: a server that is gone, or another way that does not work, is not worth the whole time
-    this.resumeWait = new AbortController();
+    const { signal: ended } = this.resumeWait;
     try {
-      await this.waitForPCReconnected(
-        sessionsBeforeRestart,
-        this.resumeWait,
-        this.carriedFrom ? carryTimeout : undefined,
-      );
+      if (res) {
+        this.latestIceServers = res; // MESH
+        const rtcConfig = this.makeRTCConfiguration(res);
+        this.pcManager.updateConfiguration(rtcConfig);
+        if (this.latestJoinResponse) {
+          this.latestJoinResponse.serverInfo = res.serverInfo;
+        }
+      } else {
+        this.log.warn('Did not receive reconnect response');
+      }
+
+      if (this.shouldFailNext) {
+        this.shouldFailNext = false;
+        throw new Error('simulated failure');
+      }
+
+      if (planned) {
+        await this.pcManager.publisher.waitForAnswer(1000); // MESH: of an offer sent just before
+      }
+      await this.pcManager.triggerIceRestart();
+      await this.waitForPCReconnected(sessionsBeforeRestart, this.resumeWait, carried);
     } catch (error) {
-      if (this.resumeWait.signal.aborted) {
+      if (ended.aborted) {
         throw new SignalReconnectError('Signal connection got severed during reconnect');
       }
       throw error;
@@ -2228,26 +2347,38 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
   private async waitForPCReconnected(
     sessionsBeforeRestart?: IceSessions,
     abortController?: AbortController,
-    timeout = this.peerConnectionTimeout,
+    /** MESH: to another server, so the connection there was before proves nothing */
+    carried = false,
   ) {
     this.pcState = PCState.Reconnecting;
 
     this.log.debug('waiting for peer connection to reconnect');
     try {
-      if (sessionsBeforeRestart && this.pcManager) {
+      if (sessionsBeforeRestart && this.pcManager && !abortController?.signal.aborted) {
         const start = Date.now();
         const signals = await Promise.race([
-          this.pcManager.waitForIceRestart(sessionsBeforeRestart, iceRestartEvidenceTimeout),
+          this.pcManager.waitForIceRestart(
+            sessionsBeforeRestart,
+            carried
+              ? this.timeLeft(this.peerConnectionTimeout)
+              : Math.min(iceRestartEvidenceTimeout, this.timeLeft(iceRestartEvidenceTimeout)),
+          ),
           new Promise<{}>((resolve) =>
             abortController?.signal.addEventListener('abort', () => resolve({ aborted: true })),
           ),
         ]);
         this.log.debug('ICE restart wait ended', { ...signals, elapsedMs: Date.now() - start });
+        if (carried && 'publisher' in signals && signals.publisher === 'timeout') {
+          throw new Error('no connection to the new server');
+        }
       }
       if (!this.pcManager) {
         throw new UnexpectedConnectionState('PC manager is closed');
       }
-      await this.pcManager.ensurePCTransportConnection(abortController, timeout);
+      await this.pcManager.ensurePCTransportConnection(
+        abortController,
+        this.timeLeft(this.peerConnectionTimeout),
+      );
       this.pcState = PCState.Connected;
     } catch (e: any) {
       // TODO do we need a `failed` state here for the PC?
@@ -2594,6 +2725,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
       }
     });
 
+    const announced = this.tellAnnounced();
     this.client.sendSyncState(
       new SyncState({
         answer:
@@ -2629,10 +2761,12 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
           subscribe: !autoSubscribe,
           participantTracks: [],
         }),
-        publishTracks: getTrackPublicationInfo(localTracks).map((t, i) => {
-          t.track = this.describeSentMedia(localTracks.filter((p) => p.track)[i], t.track);
-          return t;
-        }),
+        publishTracks: getTrackPublicationInfo(localTracks)
+          .map((t, i) => {
+            t.track = this.describeSentMedia(localTracks.filter((p) => p.track)[i], t.track);
+            return t;
+          })
+          .concat(announced), // MESH
         dataChannels: this.dataChannelsInfo(),
         trackSidsDisabled,
         datachannelReceiveStates: this.reliableReceivedState.map((seq, sid) => {
@@ -2712,6 +2846,14 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
     if (!this.url) {
       return;
     }
+    if (this.chooser) {
+      this.chooser.online(); // MESH: all servers are asked, not only the own one
+      if (this.pendingReconnect) {
+        this.clearReconnectTimeout();
+        this.attemptReconnect(ReconnectReason.RR_SIGNAL_DISCONNECTED);
+      }
+      return;
+    }
     const hasNetworkConnection = await fetch(toHttpUrl(this.url!), { method: 'HEAD' })
       .then((resp) => resp.ok)
       .catch(() => false);
@@ -2735,7 +2877,7 @@ export default class RTCEngine extends (EventEmitter as new () => TypedEventEmit
   };
 
   private handleBrowserOffline = async () => {
-    if (!this.url) {
+    if (!this.url || this.chooser) {
       return;
     }
     try {
@@ -2826,6 +2968,35 @@ export type EngineEventCallbacks = {
   serverRegionsReported: (regions: RegionSettings) => void;
   requestSubscribedCodecRefresh: () => void;
 };
+
+/** MESH */
+interface AnnouncedTrack {
+  req: AddTrackRequest;
+  /** the answer of the server */
+  info?: TrackInfo;
+  /** false: it waits for the signal connection */
+  sent: boolean;
+}
+
+/** MESH: a server that takes people now, and how to get there */
+export interface ServerChoice {
+  socket: HeldSocket;
+  relay?: RTCIceServer;
+  /** for the whole way until sound and picture work */
+  timeoutMs: number;
+}
+
+/** MESH: decides about every connection: the first one, a move, after a break, a full reconnect */
+export interface ServerChooser {
+  /** Nothing: no server answers. `full`: a new session */
+  choose(full: boolean, signal?: AbortSignal): Promise<ServerChoice | undefined>;
+  /** The attempt has failed. What the next one is, and whether there is a reason to wait before it */
+  failed(error: unknown, full: boolean): { full: boolean; now: boolean };
+  /** The own server stops soon */
+  serverStops(): void;
+  /** The browser says that there is a network again */
+  online(): void;
+}
 
 export interface RegionStrategy {
   getNextUrl(abortSignal?: AbortSignal): Promise<string | null>;

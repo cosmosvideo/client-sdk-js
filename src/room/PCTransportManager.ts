@@ -3,7 +3,7 @@ import { SignalTarget } from '@livekit/protocol';
 import log, { LoggerNames, getLogger } from '../logger';
 import TypedPromise from '../utils/TypedPromise';
 import type { Throws } from '../utils/throws';
-import { usesTcp } from './Lateness';
+import { heardMs, usesTcp } from './Lateness';
 import PCTransport, { type IceReconnectSignal, type IceSession, PCEvents } from './PCTransport';
 import { roomConnectOptionDefaults } from './defaults';
 import { ConnectionError, NegotiationError } from './errors';
@@ -398,6 +398,13 @@ export class PCTransportManager {
     const all = await Promise.all(this.requiredTransports.map((t) => t.getStats()));
     const known = all.map((stats) => stats && usesTcp(stats)).filter((tcp) => tcp !== undefined);
     return known.length ? known.some(Boolean) : undefined;
+  }
+
+  /** MESH: ms since anything came over any of the connections; unknown in some browsers */
+  async heardMs(): Promise<number | undefined> {
+    const all = await Promise.all(this.requiredTransports.map((t) => t.getStats()));
+    const known = all.map((s) => s && heardMs(s)).filter((ms): ms is number => ms !== undefined);
+    return known.length ? Math.min(...known) : undefined;
   }
 
   private get requiredTransports() {

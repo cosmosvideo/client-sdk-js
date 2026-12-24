@@ -8,7 +8,7 @@ const item = (sequence: number, size: number, sent: boolean) => ({
 });
 
 /** MESH: what was sent is kept that long, the server may die with it */
-const kept = () => vi.advanceTimersByTime(3000);
+const kept = () => vi.advanceTimersByTime(6000);
 
 describe('DataPacketBuffer', () => {
   beforeEach(() => vi.useFakeTimers());
@@ -23,7 +23,7 @@ describe('DataPacketBuffer', () => {
     buffer.alignBufferedAmount(0);
     expect(buffer.getAll().map((i) => i.sequence)).toEqual([1, 2]);
 
-    vi.advanceTimersByTime(1000);
+    vi.advanceTimersByTime(4000);
     buffer.alignBufferedAmount(0);
     expect(buffer.getAll().map((i) => i.sequence)).toEqual([2]);
   });

@@ -1148,14 +1148,14 @@ describe('waitForNewIceSession', () => {
     expect(await wait).toBe('timeout');
   });
 
-  it('times out when the stats carry no username fragment to tell the generation by', async () => {
+  it('says so when the stats carry no username fragment to tell the generation by', async () => {
     pc.pair = { id: 'old' };
     const { wait } = await startWait();
     pc.setConnectionState('connecting');
     pc.restartTo({ id: 'new' });
     pc.setConnectionState('connected');
     await vi.advanceTimersByTimeAsync(2000);
-    expect(await wait).toBe('timeout');
+    expect(await wait).toBe('unknown');
   });
 
   it('times out while the old pair still carries the connection', async () => {
@@ -1214,5 +1214,45 @@ describe('trackless outgoing microphone codec settings', () => {
     expect(fmtpOf(answer, '1', 111)).toBe(fmtpOf(answer, '0', 111));
     transport.releaseSender(outgoing);
     expect(placeholderMidsFromTransceivers([incoming, outgoing])).toEqual(new Set(['0', '1']));
+  });
+});
+
+describe('withdrawOffer', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('takes back an offer without an answer, whose answer is ignored from then on', async () => {
+    const applied: RTCSessionDescriptionInit[] = [];
+    class FakePeerConnection {
+      signalingState: RTCSignalingState = 'stable';
+
+      async setLocalDescription(sd: RTCSessionDescriptionInit) {
+        applied.push(sd);
+        this.signalingState = 'stable';
+      }
+
+      async setRemoteDescription(sd: RTCSessionDescriptionInit) {
+        applied.push(sd);
+      }
+
+      getTransceivers() {
+        return [];
+      }
+    }
+    vi.stubGlobal('RTCPeerConnection', FakePeerConnection);
+    const transport = new PCTransport();
+    const pc = (transport as unknown as { pc: FakePeerConnection }).pc;
+    transport.latestOfferId = 7;
+
+    await transport.withdrawOffer();
+    expect(applied).toEqual([]);
+    expect(transport.isStaleAnswer(7)).toBe(false);
+
+    pc.signalingState = 'have-local-offer';
+    await transport.withdrawOffer();
+    expect(applied).toEqual([{ type: 'rollback' }]);
+    expect(await transport.setRemoteDescription({ type: 'answer', sdp: PUBLISHER_SDP }, 7)).toBe(
+      false,
+    );
+    expect(applied).toHaveLength(1);
   });
 });

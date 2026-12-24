@@ -851,7 +851,6 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         });
     }
 
-    const tried: string[] = []; // MESH
     const connectFn = async (
       resolve: () => void,
       reject: (reason: any) => void,
@@ -881,15 +880,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
         if (abortController.signal.aborted) {
           throw ConnectionError.cancelled('Connection attempt aborted');
         }
-        let target = regionUrl ?? url;
-        if (this.keeper && !regionUrl) {
-          target = (await this.keeper.first()) ?? url; // MESH
-          if (abortController.signal.aborted) {
-            throw ConnectionError.cancelled('Connection attempt aborted');
-          }
-        }
-        tried.push(target);
-        await this.attemptConnection(target, token, opts, abortController);
+        await this.attemptConnection(regionUrl ?? url, token, opts, abortController);
         this.abortController = undefined;
         resolve();
       } catch (error) {
@@ -897,14 +888,12 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
           this.keeper &&
           error instanceof ConnectionError &&
           canFailOverToAnotherRegion(error) &&
-          !abortController.signal.aborted
+          !abortController.signal.aborted &&
+          this.keeper.failed(error, true).now // MESH: there is another server
         ) {
-          const next = await this.keeper.first(tried); // MESH
-          if (next && !abortController.signal.aborted) {
-            this.recreateEngine(true);
-            await connectFn(resolve, reject, next);
-            return;
-          }
+          this.recreateEngine(true);
+          await connectFn(resolve, reject);
+          return;
         }
         if (
           this.regionUrlProvider &&
@@ -1070,8 +1059,6 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
     this.localParticipant.identity = getTokenIdentity(token) ?? '';
     if (this.regionUrlProvider?.isCloud()) {
       engine.setRegionStrategy(this.createRegionStrategy());
-    } else if (this.keeper) {
-      engine.setRegionStrategy(this.keeper.strategy(engine)); // MESH
     }
 
     this.acquireAudioContext(true).catch((error) =>
@@ -1130,7 +1117,7 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
 
     try {
       await engine.waitForPCInitialConnection(
-        this.connOptions.peerConnectionTimeout,
+        engine.timeLeft(this.connOptions.peerConnectionTimeout), // MESH
         abortController,
       );
     } catch (e) {

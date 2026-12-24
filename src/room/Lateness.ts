@@ -111,6 +111,19 @@ export class Lateness {
 
 /** Whether the connection goes over TCP, straight or to the relay. Unknown while it has none. */
 export function usesTcp(stats: RTCStatsReport): boolean | undefined {
+  const pair = selectedPair(stats);
+  const local = stats.get(pair?.localCandidateId ?? '');
+  return local && (local.relayProtocol ?? local.protocol) !== 'udp';
+}
+
+/** ms since anything came: sound, picture, data or a report about them. Not every browser says it. */
+export function heardMs(stats: RTCStatsReport): number | undefined {
+  const pair = selectedPair(stats);
+  const at = pair?.lastPacketReceivedTimestamp;
+  return at ? Math.max(0, pair.timestamp - at) : undefined;
+}
+
+function selectedPair(stats: RTCStatsReport) {
   let pairId: string | undefined;
   let markedPairId: string | undefined;
   stats.forEach((s) => {
@@ -120,6 +133,5 @@ export function usesTcp(stats: RTCStatsReport): boolean | undefined {
       markedPairId = s.id; // Firefox
     }
   });
-  const local = stats.get(stats.get(pairId ?? markedPairId ?? '')?.localCandidateId ?? '');
-  return local && (local.relayProtocol ?? local.protocol) !== 'udp';
+  return stats.get(pairId ?? markedPairId ?? '');
 }

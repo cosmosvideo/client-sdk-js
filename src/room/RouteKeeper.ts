@@ -1,8 +1,11 @@
+import { HeldSocket } from '../api/HeldSocket';
 import type { ServerList } from '../options';
 import type { CoreRoom } from './CoreRoom';
 import { Lateness } from './Lateness';
 import type RTCEngine from './RTCEngine';
-import type { RegionStrategy } from './RTCEngine';
+import type { ServerChoice, ServerChooser } from './RTCEngine';
+import { ServerSearch } from './ServerSearch';
+import { ConnectionError, ConnectionErrorReason, SignalReconnectError } from './errors';
 import { EngineEvent } from './events';
 import {
   type LossSeen,
@@ -11,7 +14,6 @@ import {
   average,
   betterRoute,
   cleanUdp,
-  firstToAnswer,
   isMore,
   longestMeasureMs,
   lookForMs,
@@ -24,9 +26,12 @@ import {
   seenOn,
   shortestMeasureMs,
 } from './routes';
+import { sleep } from './utils';
 
-// MESH: everything in this file is ours. Keeps the room on the best way to the group of servers.
+// MESH: everything in this file is ours. Keeps the room on the best way to the group of servers. Every
+// connection goes where it says: the first one, a move, after a break, a full reconnect.
 //
+//   connect()                  → a WebSocket to every server, the first that is ready gets the client
 //   the room has connected     → the round: every way to every server, two at a time, again every 30 min.
 //                                It moves nobody, it only tells a look where to begin. But who is on TCP
 //                                goes over to a clean way over UDP to the same server: nobody notices
@@ -34,7 +39,10 @@ import {
 //                                the next three; again a minute after the last, or when it loses more.
 //                                Over TCP nothing is lost, it comes late: > 5 % of our pings do
 //   another way is clearly better → the session goes over, to another server too
-//   the server dies            → the session goes to another server that answers, without measuring
+//   the connection breaks      → the same race, the own server is one of them. While sound or data still comes only
+//                                the WebSocket is gone: then the own server alone is asked, for 5 s
+//   the server stops           → the same race among the others, while it still serves
+//   no sound and picture in 5 s → the next one that is ready, with the session; after the last one a new session
 
 /** what the server says about the line of this client since it joined, both ways apart */
 export interface LineLoss {
@@ -59,8 +67,6 @@ const turnsForEach = 3;
 const roundEveryMs = 30 * 60_000;
 /** no better way: how long until the next look */
 const repeatMs = 60_000;
-/** the browser stays on the old way for some seconds after the change, up to 6 were seen */
-const settleMs = 10_000;
 /** a way that turns out bad that soon after the change to it was measured wrong */
 const trialMs = 60_000;
 /** how long the loss really seen on such a way counts more than what is measured */
@@ -72,8 +78,18 @@ const pingEveryMs = 100;
 const minPings = 100;
 /** the browser may go over to TCP, or back, at any time */
 const transportEveryMs = 10_000;
-/** the own server gets that long to answer before the room looks elsewhere, and the best others too */
-const answerMs = 1000;
+/** a server has that long to bring sound and picture when there is another one to go to */
+const attemptMs = 5000;
+/** the last one gets the usual time */
+const lastAttemptMs = 15_000;
+/** nothing has come for so long: the server or the line is dead. The WebSocket needs 3 s to notice it, and a
+ *  server that has died has been silent for longer than this by then */
+const silentMs = 1500;
+const stillHeardEveryMs = 500;
+/** the clients of a server that has died come to another one together: they do not all measure at once */
+const apartMs = 30_000;
+/** the own server stops and no other one takes us yet */
+const askAgainMs = 1000;
 
 const shown = (m: Measured) => ({
   url: m.route.url,
@@ -83,6 +99,8 @@ const shown = (m: Measured) => ({
   lossDown: Math.round(m.lossDown * 1000) / 10,
   rttMs: Math.round(m.rttMs),
   ...(m.tcp ? { tcp: true } : {}),
+  ...(m.refused ? { refused: true } : {}),
+  ...(m.breaks?.length ? { breaks: m.breaks } : {}),
 });
 
 interface Reported extends LineLoss {
@@ -99,7 +117,7 @@ function worse(from: Reported, to: Reported): LossSeen & { ms: number } {
   return { ...(up.loss > down.loss ? up : down), ms: Math.round(to.at - from.at) };
 }
 
-export class RouteKeeper {
+export class RouteKeeper implements ServerChooser {
   private engine?: RTCEngine;
 
   private reports: Reported[] = [];
@@ -134,11 +152,26 @@ export class RouteKeeper {
 
   private pinging?: ReturnType<typeof setInterval>;
 
-  /** the connection has just changed: what comes late now is about the old way */
-  private quietUntil = 0;
+  /** to another way to the same server */
+  private changing = false;
 
-  /** the next restart is our own */
-  private leaving = false;
+  private servers = new ServerSearch(
+    (url, onChange) => new HeldSocket(url, this.engine!.accessToken!, onChange),
+  );
+
+  /** the server that has the session */
+  private session?: string;
+
+  /** where the present attempt goes */
+  private current?: HeldSocket;
+
+  /** servers that did not work since the session was last fine */
+  private bad = new Set<string>();
+
+  /** a measured way that is better, and a server that stops */
+  private wanted?: Route;
+
+  private stopping?: string;
 
   private abort = new AbortController();
 
@@ -147,40 +180,165 @@ export class RouteKeeper {
     private list: ServerList,
   ) {}
 
-  /** The first server to answer. */
-  first(exclude: string[] = [], timeoutMs?: number) {
-    return firstToAnswer(
-      this.list.urls.filter((url) => !exclude.includes(url)),
-      timeoutMs,
+  // ---- where a connection goes -----------------------------------------------
+
+  async choose(full: boolean, signal?: AbortSignal): Promise<ServerChoice | undefined> {
+    const own = this.session;
+    const only = full ? undefined : await this.ownServer(signal);
+    const socket = only ?? (await this.servers.next(this.candidates(), signal));
+    if (!socket || signal?.aborted) {
+      const { refusal } = this.servers;
+      if (refusal && !signal?.aborted) throw refusal;
+      return undefined;
+    }
+    this.servers.take(socket);
+    this.current = socket;
+    const { url } = socket;
+    const { wanted, engine } = this;
+    if (own && url !== own && url !== wanted?.url) {
+      this.tell({
+        event: 'another server',
+        why: this.stopping === own ? 'the server stops' : 'the connection broke',
+        from: own,
+        to: url,
+        tookMs: this.servers.tookMs,
+      });
+    }
+    let relay: RTCIceServer | undefined;
+    if (url === wanted?.url) relay = wanted.relay;
+    else if (url === own && !full && engine?.transportsWork) relay = engine.relayOnly; // else it may be the reason
+    const others = this.list.urls.some(
+      (u) => u !== url && !this.bad.has(u) && (only || this.servers.isOpen(u)),
     );
+    return { socket, relay, timeoutMs: others ? attemptMs : lastAttemptMs };
   }
 
-  /** The first to answer of those that lost least when they were measured, then of all. */
-  private async another(exclude: string[]) {
-    const all = this.adjust(this.measured);
+  /** Only the WebSocket broke, sound still comes: the own server is worth waiting for as long as it does. */
+  private async ownServer(signal?: AbortSignal) {
+    const { engine, session, bad } = this;
+    if (!engine || !session || this.wanted || this.stopping === session || bad.has(session)) return;
+    const heard = async () => ((await engine.heardMs()) ?? Infinity) < silentMs;
+    if (!(await heard())) return;
+    const silent = new AbortController();
+    const end = () => silent.abort();
+    signal?.addEventListener('abort', end, { once: true });
+    const watch = setInterval(async () => {
+      if (!(await heard().catch(() => false))) end();
+    }, stillHeardEveryMs);
+    try {
+      return await this.servers.next([[session]], silent.signal);
+    } finally {
+      clearInterval(watch);
+      signal?.removeEventListener('abort', end);
+    }
+  }
+
+  /** The servers to ask, those to take first in the first group. */
+  private candidates(): string[][] {
+    const { wanted, bad } = this;
+    const all = this.list.urls.filter((url) => !bad.has(url));
+    // those that lost clearly more than others when they were measured are for the case that no other answers
+    const measured = this.adjust(this.measured);
     const loss = (url: string) => {
-      const ways = all.filter((m) => m.route.url === url);
+      const ways = measured.filter((m) => m.route.url === url);
       return ways.length ? Math.min(...ways.map(lossOf)) : 0; // not measured yet: may be clean
     };
-    const others = this.list.urls.filter((url) => !exclude.includes(url));
-    const least = Math.min(...others.map(loss));
-    const worst = others.filter((url) => loss(url) >= least + lossStep);
-    const best = worst.length ? await this.first([...exclude, ...worst], answerMs) : undefined;
-    return best ?? this.first(exclude);
+    const first = wanted && all.includes(wanted.url) ? [wanted.url] : [];
+    const rest = all.filter((url) => !first.includes(url));
+    const least = Math.min(...rest.map(loss));
+    const clean = rest.filter((url) => loss(url) < least + lossStep);
+    const groups = [first, clean, rest.filter((url) => !clean.includes(url))];
+    return groups.filter((group) => group.length);
   }
 
-  /** Where a full reconnect goes when the server does not take the client back. */
-  strategy(engine: RTCEngine): RegionStrategy {
-    const tried: string[] = [];
-    return {
-      getNextUrl: async () => {
-        tried.push(engine.serverUrl!);
-        return (await this.another(tried)) ?? null;
-      },
-      resetAttempts: () => {
-        tried.length = 0;
-      },
-    };
+  failed(error: unknown, full: boolean): { full: boolean; now: boolean } {
+    const { current } = this;
+    this.current = undefined;
+    current?.close('it did not work');
+    if (current && !full && isLeave(error)) return { full: true, now: true }; // it wants a new session
+    if (current) {
+      this.changedForNothing(1);
+      this.bad.add(current.url);
+      // the browser has given up its connection to the server before
+      if (!full && this.session) this.bad.add(this.session);
+    }
+    this.wanted = undefined;
+    if (current && this.list.urls.some((url) => !this.bad.has(url))) return { full, now: true };
+    const tried = this.bad.size > 0;
+    this.bad.clear();
+    // only the signal connection to the only server broke, the session is fine
+    if (!full && current?.url === this.session && error instanceof SignalReconnectError)
+      return { full, now: false };
+    return { full: full || tried, now: tried && !full };
+  }
+
+  serverStops() {
+    this.stopping = this.engine?.serverUrl;
+    if (!this.engine?.isBroken) this.leaveStopping(this.engine!).catch(this.onError);
+  }
+
+  /** The server goes on serving until we have left. */
+  private async leaveStopping(engine: RTCEngine) {
+    const own = this.stopping!;
+    const still = () => this.engine === engine && engine.serverUrl === own && !engine.isBroken;
+    while (still()) {
+      const others = this.candidates().map((group) => group.filter((url) => url !== own));
+      if (await this.servers.next(others)) {
+        if (still()) engine.move();
+        return; // else the attempt that goes on has asked for itself
+      }
+      await sleep(askAgainMs);
+    }
+  }
+
+  online() {
+    this.servers.reopen();
+  }
+
+  /** Goes to this way, the present one works until then. @internal */
+  async moveTo(route: Route) {
+    const { engine } = this;
+    if (!engine) return;
+    this.last = undefined;
+    this.changed = { to: route, at: performance.now() };
+    if (route.url === engine.serverUrl) {
+      await this.changeWay(engine, route);
+      return;
+    }
+    const socket = await this.servers.next([[route.url]]);
+    if (this.engine !== engine || engine.isBroken) return;
+    if (!socket) {
+      this.changedForNothing(1);
+      this.servers.stop();
+      return;
+    }
+    this.wanted = route;
+    engine.move();
+  }
+
+  /** The server and the signal connection to it stay. */
+  private async changeWay(engine: RTCEngine, { relay }: Route) {
+    this.changing = true;
+    const works = await engine.changeWay(relay).finally(() => {
+      this.changing = false;
+    });
+    if (this.engine !== engine) return;
+    this.newConnection();
+    if (works) this.changed!.at = performance.now();
+    else if (works === false) this.changedForNothing(1);
+    else this.changed = undefined; // the break is not its fault
+  }
+
+  /** Sound and picture work. */
+  private works(engine: RTCEngine) {
+    if (this.engine !== engine) return;
+    this.session = engine.serverUrl;
+    this.current = undefined;
+    this.wanted = undefined;
+    this.bad.clear();
+    this.servers.stop();
+    if (this.stopping === this.session) this.leaveStopping(engine).catch(this.onError);
+    else this.stopping = undefined;
   }
 
   /** The room has a new engine. */
@@ -191,37 +349,41 @@ export class RouteKeeper {
     this.setTcp(engine, false);
     this.transportSeenAt = -Infinity;
     let server = engine.serverUrl;
+    engine.chooser = this;
     engine.onLineLoss = (loss) => this.onReport(engine, loss);
     engine.onPing = (number) => this.lateness.answered(number);
-    engine.onServerStops = () => {
-      this.leaveServer(engine, 'the server stops').catch(this.onError);
-      return true;
-    };
-    engine.onCarryFailed = () => {
-      this.leaving = false; // the full reconnect that follows is because of the way
-    };
+    engine.on(EngineEvent.SignalConnected, () => {
+      this.session = engine.serverUrl;
+    });
     engine.on(EngineEvent.Connected, () => {
+      this.works(engine);
       server = engine.serverUrl;
       this.startRound(engine);
     });
     engine.on(EngineEvent.Resumed, () => {
-      this.leaving = false;
+      this.works(engine);
       if (engine.serverUrl === server) return;
       server = engine.serverUrl;
       this.reports = [];
       this.abortAll(); // it is about the ways of the other server
-      this.startRound(engine);
+      this.startRoundLater(engine, Math.random() * apartMs);
     });
-    engine.on(EngineEvent.Resuming, this.onResuming);
+    engine.on(EngineEvent.Resuming, () => this.newConnection());
     engine.on(EngineEvent.Restarting, this.onRestarting);
     engine.on(EngineEvent.Restarted, () => {
+      this.works(engine);
       server = engine.serverUrl;
-      this.startRound(engine);
+      this.startRoundLater(engine, Math.random() * apartMs);
     });
   }
 
   stop() {
     this.engine = undefined;
+    this.session = this.stopping = this.wanted = undefined;
+    this.bad.clear();
+    this.current?.close('the room is left');
+    this.current = undefined;
+    this.servers.stop();
     clearInterval(this.pinging);
     this.abortAll();
   }
@@ -238,7 +400,7 @@ export class RouteKeeper {
   private onReport(engine: RTCEngine, loss: LineLoss) {
     if (this.engine !== engine) return;
     const now = { ...loss, at: performance.now() };
-    if (this.changed && now.at - this.changed.at < settleMs) return;
+    if (this.changing || engine.isBroken) return; // it may be about the old way
     if (now.at - this.transportSeenAt >= transportEveryMs) {
       this.lookAtTransport(engine).catch(this.onError);
     }
@@ -294,7 +456,7 @@ export class RouteKeeper {
     clearInterval(this.pinging);
     if (!tcp) return;
     this.pinging = setInterval(() => {
-      if (engine.isBroken || performance.now() < this.quietUntil) {
+      if (engine.isBroken || this.changing) {
         this.lateness.reset();
         return;
       }
@@ -304,9 +466,9 @@ export class RouteKeeper {
     }, pingEveryMs);
   }
 
-  /** The connection changes: count anew when it has settled, and see what it goes over. */
+  /** The connection has changed: count anew, and see what it goes over. */
   private newConnection() {
-    this.quietUntil = performance.now() + settleMs;
+    this.reports = [];
     this.transportSeenAt = -Infinity;
     this.lateness.reset();
   }
@@ -358,11 +520,17 @@ export class RouteKeeper {
     });
 
   private remember(all: Measured[]) {
-    const others = this.measured.filter((m) => !all.some((a) => sameRoute(a.route, m.route)));
-    this.measured = [...others, ...all];
+    const answered = all.filter((m) => !m.refused);
+    const others = this.measured.filter((m) => !answered.some((a) => sameRoute(a.route, m.route)));
+    this.measured = [...others, ...answered];
   }
 
   // ---- the round -------------------------------------------------------------
+
+  private startRoundLater(engine: RTCEngine, ms: number) {
+    clearTimeout(this.nextRound);
+    this.nextRound = setTimeout(() => this.startRound(engine), ms);
+  }
 
   private startRound(engine: RTCEngine) {
     if (this.engine !== engine) return;
@@ -372,7 +540,7 @@ export class RouteKeeper {
       .catch(this.onError)
       .finally(() => {
         if (signal.aborted) return;
-        this.nextRound = setTimeout(() => this.startRound(engine), roundEveryMs);
+        this.startRoundLater(engine, roundEveryMs);
       });
   }
 
@@ -417,17 +585,10 @@ export class RouteKeeper {
     if (!(await engine.usesTcp())) return;
     while (this.looking) await this.looking;
     if (signal.aborted || this.engine !== engine || engine.isBroken) return;
-    if (this.changed && performance.now() - this.changed.at < settleMs) return; // has just been moved
     const best = cleanUdp(this.adjust(all), { url: engine.serverUrl! });
     if (!best) return;
     this.tell({ event: 'over UDP', to: shown(best) });
-    this.changeTo(engine, best.route);
-  }
-
-  private changeTo(engine: RTCEngine, to: Route) {
-    this.last = undefined;
-    this.changed = { to, at: performance.now() };
-    engine.changeWay(to.relay);
+    await this.moveTo(best.route);
   }
 
   // ---- the look --------------------------------------------------------------
@@ -478,6 +639,7 @@ export class RouteKeeper {
       [own] = all;
       // the call may be on TCP where a new connection gets UDP: the same way anew
       best = betterRoute(all, current) ?? (this.tcp ? cleanUdp(all, current) : undefined);
+      if (own.refused) break; // nothing to compare with
       if (!own.tcp && lossOf(own) < lossStep) break; // nothing can be clearly better
     }
     if (!own) return;
@@ -491,60 +653,20 @@ export class RouteKeeper {
       measured: measured.map(shown),
     });
     if (!best) {
-      const now = seenOn(own);
+      const now = own.refused ? seen : seenOn(own);
       this.last = { endedAt: performance.now(), ...(seen.loss > now.loss ? seen : now) };
       return;
     }
-    if (best.route.url === current.url) {
-      this.changeTo(engine, best.route);
-    } else {
-      this.last = undefined;
-      this.changed = { to: best.route, at: performance.now() };
-      this.leaving = true;
-      await engine.carryTo(best.route.url, best.route.relay);
-    }
+    await this.moveTo(best.route);
   }
-
-  // ---- the server is gone ----------------------------------------------------
-
-  private onResuming = (planned?: boolean) => {
-    this.newConnection();
-    if (planned || !this.engine) return;
-    this.leaveServer(this.engine, 'the connection broke').catch(this.onError);
-  };
 
   private onRestarting = () => {
     this.abortAll(); // it is about the way that is left
     this.newConnection();
-    this.reports = [];
     this.last = undefined;
-    if (this.leaving) {
-      this.leaving = false;
-      return;
-    }
-    this.changedForNothing(1);
-    this.changed = undefined;
-    if (this.engine) this.engine.relayOnly = undefined; // the way may be the reason
+    if (!this.wanted) this.changed = undefined;
   };
-
-  private async leaveServer(engine: RTCEngine, why: string) {
-    const own = engine.serverUrl!;
-    const started = performance.now();
-    const others = this.another([own]);
-    if (why !== 'the server stops' && (await firstToAnswer([own], answerMs))) {
-      return; // the server is there: the connection resumes
-    }
-    const url = await others;
-    if (this.engine !== engine || engine.serverUrl !== own || !url) return;
-    if (!engine.isBroken && why !== 'the server stops') return; // it has come back meanwhile
-    this.tell({
-      event: 'another server',
-      why,
-      from: own,
-      to: url,
-      tookMs: Math.round(performance.now() - started),
-    });
-    this.changed = undefined;
-    await engine.carryTo(url);
-  }
 }
+
+const isLeave = (error: unknown) =>
+  error instanceof ConnectionError && error.reason === ConnectionErrorReason.LeaveRequest;

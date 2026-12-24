@@ -68,6 +68,7 @@ import type { NonSharedUint8Array } from '../type-polyfills/non-shared-typed-arr
 import { AsyncQueue } from '../utils/AsyncQueue';
 import { abortSignalTimeout } from '../utils/abort-signal-polyfill';
 import { announceMachine } from '../utils/machineInspector';
+import type { HeldSocket } from './HeldSocket';
 import {
   type SignalLifecycleState,
   type SignalMachine,
@@ -266,6 +267,12 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
   connectOptions?: ConnectOpts;
 
   ws?: WebSocketStream;
+
+  /** MESH: the next join or reconnect goes over this open socket, and has that long for the answer */
+  held?: { socket: HeldSocket; timeoutMs: number };
+
+  /** MESH: the present connection was one of these */
+  private overHeld = false;
 
   get currentState() {
     return lifecycleToConnectionState(this.lifecycleState);
@@ -481,21 +488,30 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
 
     let rtcUrl: string;
     let validateUrl: string;
+    let joinRequest: Uint8Array | undefined; // MESH
+    const { held } = this;
+    this.held = undefined;
+    this.overHeld = !!held;
     try {
       this.connectOptions = opts;
       this.useV0SignalPath = useV0Path;
 
       const clientInfo = getClientInfo(opts.clientInfoCapabilities, opts.choosesRoute);
-      const params = useV0Path
-        ? createConnectionParams(token, clientInfo, opts)
-        : await createJoinRequestConnectionParams(
-            token,
-            clientInfo,
-            opts,
-            publisherOffer,
-            addTrackRequests,
-          );
-      rtcUrl = createRtcUrl(url, params, useV0Path).toString();
+      if (held) {
+        joinRequest = await createJoinRequest(clientInfo, opts, publisherOffer, addTrackRequests);
+        rtcUrl = held.socket.ws.url;
+      } else {
+        const params = useV0Path
+          ? createConnectionParams(token, clientInfo, opts)
+          : await createJoinRequestConnectionParams(
+              token,
+              clientInfo,
+              opts,
+              publisherOffer,
+              addTrackRequests,
+            );
+        rtcUrl = createRtcUrl(url, params, useV0Path).toString();
+      }
       validateUrl = createValidateUrl(rtcUrl).toString();
     } catch (e) {
       // the executor below owns the lock from here on
@@ -566,7 +582,9 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
         // MESH: on a planned move the previous transport works until the new one does. What was sent on
         // it arrives, and its reading loop goes on: answers that are on their way arrive too.
         const previous = planned ? this.ws : undefined;
-        if (this.ws && !previous) {
+        if (this.ws && !previous && held) {
+          this.ws.close({ closeCode: 1000, reason: 'replaced' }); // MESH: nobody waits for it
+        } else if (this.ws && !previous) {
           const startClose = performance.now();
           await this.teardownTransport('replaced by a new connection attempt');
           this.log.debug(`closed previous ws connection in ${performance.now() - startClose}ms`);
@@ -584,7 +602,7 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
           reconnect: opts.reconnect,
           reconnectReason: opts.reconnectReason,
         });
-        this.ws = new WebSocketStream<ArrayBuffer>(rtcUrl);
+        this.ws = held?.socket.ws ?? new WebSocketStream<ArrayBuffer>(rtcUrl);
 
         // A failed upgrade closes the socket, so `opened` and `closed` settle for the same cause — but
         // only the `opened` path can classify it (a 401 is known after asking the validate endpoint).
@@ -602,9 +620,10 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
             .then((closeInfo) => {
               if (this.isEstablishingConnection && !upgradeFailed) {
                 reject(
-                  ConnectionError.internal(
-                    `Websocket got closed during a (re)connection attempt: ${closeInfo.reason}`,
-                  ),
+                  held?.socket.refusal ??
+                    ConnectionError.internal(
+                      `Websocket got closed during a (re)connection attempt: ${closeInfo.reason}`,
+                    ),
                 );
               }
               this.log.debug('websocket closed', {
@@ -638,7 +657,8 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
                 );
               }
             });
-          const connection = await this.ws.opened.catch(async (reason: unknown) => {
+          const opened = held ? Promise.resolve(held.socket.join(joinRequest!)) : this.ws.opened;
+          const connection = await opened.catch(async (reason: unknown) => {
             if (alreadyAborted) {
               // the abort handler has already rejected this attempt; don't probe the validate
               // endpoint for a failure nobody is waiting on
@@ -672,7 +692,9 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
           // wrong signal.
           let firstSignalResponse: SignalResponse;
           try {
-            const deadline = Date.now() + JOIN_RESPONSE_TIMEOUT;
+            const deadline =
+              Date.now() +
+              Math.min(JOIN_RESPONSE_TIMEOUT, held?.timeoutMs ?? JOIN_RESPONSE_TIMEOUT);
             // eslint-disable-next-line no-constant-condition
             while (true) {
               const remaining = deadline - Date.now();
@@ -716,7 +738,7 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
             // No usable first message in time: release the reader and tear down the ws
             // so we surface the timeout instead of leaking an open connection.
             signalReader.releaseLock();
-            reject(e);
+            reject(held?.socket.refusal ?? e);
             this.close();
             return;
           }
@@ -790,6 +812,9 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
           break;
         }
         const resp = parseSignalResponse(value);
+        if (attemptId !== this.attemptId && resp.message?.case === 'leave') {
+          continue; // MESH: the server that is left already says that it stops
+        }
         this.handleSignalResponse(resp);
       } catch (e) {
         // only an unexpected loss is an error: a read that fails because we closed the socket
@@ -1018,13 +1043,16 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
     });
   }
 
+  /** MESH: what is sent now waits until the connection is back */
+  get holdsRequests() {
+    return this.lifecycleState === 'reconnecting' || this.queuedRequests.length > 0;
+  }
+
   private async sendRequest(message: SignalMessage, fromQueue: boolean = false) {
     // capture all requests while reconnecting and put them in a queue
     // unless the request originates from the queue, then don't enqueue again
     const canQueue = !fromQueue && !canPassThroughQueue(message);
-    const isHoldingRequests =
-      this.lifecycleState === 'reconnecting' || this.queuedRequests.length > 0;
-    if (canQueue && isHoldingRequests) {
+    if (canQueue && this.holdsRequests) {
       this.queuedRequests.push(async () => {
         await this.sendRequest(message, true);
       });
@@ -1177,7 +1205,8 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
     if (readError !== undefined) {
       this.log.error(`error reading from signal stream`, { error: readError });
     }
-    await this.teardownTransport(reason);
+    const closed = this.teardownTransport(reason);
+    if (!this.overHeld) await closed; // MESH: a dead server does not answer the goodbye
     this.log.info(`websocket connection closed: ${reason}`, { reason });
     if (simulateReconnectDelay) {
       this.log.info(`waiting for ${simulateReconnectDelay}ms until reconnecting signal`);
@@ -1500,7 +1529,23 @@ async function createJoinRequestConnectionParams(
 ): Promise<URLSearchParams> {
   const params = new URLSearchParams();
   params.set('access_token', token);
+  const wrappedBytes = await createJoinRequest(info, opts, publisherOffer, addTrackRequests);
+  const bytesToBase64 = (bytes: Uint8Array) => {
+    const binString = Array.from(bytes, (byte) => String.fromCodePoint(byte)).join('');
+    return btoa(binString);
+  };
+  params.set('join_request', bytesToBase64(wrappedBytes).replace(/\+/g, '-').replace(/\//g, '_'));
 
+  return params;
+}
+
+/** The bytes of a WrappedJoinRequest. */
+async function createJoinRequest(
+  info: ClientInfo,
+  opts: ConnectOpts,
+  publisherOffer?: SessionDescription,
+  addTrackRequests: AddTrackRequest[] = [],
+): Promise<Uint8Array> {
   const joinRequest = new JoinRequest({
     clientInfo: info,
     connectionSettings: new ConnectionSettings({
@@ -1552,12 +1597,5 @@ async function createJoinRequestConnectionParams(
     joinRequest: requestBytes,
     compression,
   });
-  const wrappedBytes = wrappedJoinRequest.toBinary();
-  const bytesToBase64 = (bytes: Uint8Array) => {
-    const binString = Array.from(bytes, (byte) => String.fromCodePoint(byte)).join('');
-    return btoa(binString);
-  };
-  params.set('join_request', bytesToBase64(wrappedBytes).replace(/\+/g, '-').replace(/\//g, '_'));
-
-  return params;
+  return wrappedJoinRequest.toBinary();
 }

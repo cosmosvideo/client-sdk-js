@@ -4,9 +4,48 @@ import type { ServerList } from '../options';
 import type { CoreRoom } from './CoreRoom';
 import type RTCEngine from './RTCEngine';
 import { RouteKeeper } from './RouteKeeper';
+import { SignalReconnectError } from './errors';
 import { EngineEvent } from './events';
 import * as routes from './routes';
 import type { Measured, Route } from './routes';
+
+/** a server says "ready" after 50 ms, one that does not answer never does, one that stops refuses */
+const answers = new Map<string, 'ready' | 'silent' | 'refuses'>();
+const sockets: { url: string; state: string }[] = [];
+vi.mock('../api/HeldSocket', () => ({
+  HeldSocket: class {
+    state = 'opening';
+
+    readyAt = 0;
+
+    refusal?: Error;
+
+    constructor(
+      readonly url: string,
+      token: string,
+      private onChange: () => void,
+    ) {
+      expect(token).toBe('token');
+      sockets.push(this);
+      const how = answers.get(url) ?? 'ready';
+      if (how === 'refuses') setTimeout(() => this.close(), 50);
+      if (how === 'ready') {
+        setTimeout(() => {
+          if (this.state !== 'opening') return;
+          this.state = 'ready';
+          this.readyAt = performance.now();
+          onChange();
+        }, 50);
+      }
+    }
+
+    close() {
+      if (this.state === 'closed') return;
+      this.state = 'closed';
+      this.onChange();
+    }
+  },
+}));
 
 const cloudflare = { urls: 'turn:cf.test:3478' };
 
@@ -15,7 +54,9 @@ function setup(given: Partial<ServerList> = {}) {
   const world: Record<string, number> = {};
   /** ways that go over TCP, and the call itself */
   const tcp = new Set<string>();
-  const net = { tcp: false, late: 0, answers: true };
+  /** servers that have no room for one more measurement */
+  const refused = new Set<string>();
+  const net = { tcp: false, late: 0, answers: true, silentMs: 3500 as number | undefined };
   const name = (r: Route) => [new URL(r.url).hostname.split('.')[0], r.relay?.urls].join('|');
   type Look = { at: number; minMs?: number; ways: string[] };
   const looks: Look[] = [];
@@ -45,17 +86,15 @@ function setup(given: Partial<ServerList> = {}) {
           lossUp: world[name(route)] ?? 0,
           lossDown: 0,
           rttMs: 50,
+          ...(refused.has(name(route)) ? { packets: 0, lossUp: 1, refused: true } : {}),
           ...(tcp.has(name(route)) ? { tcp: true, proof: 100 } : {}),
         })),
       );
     },
   );
-  const answers = new Set(['wss://eu.test', 'wss://us.test', 'wss://ap.test']);
-  vi.spyOn(routes, 'firstToAnswer').mockImplementation(async (urls) => {
-    const url = urls.find((u) => answers.has(u));
-    if (!url) await new Promise((resolve) => setTimeout(resolve, 1000));
-    return url;
-  });
+  answers.clear();
+  sockets.length = 0;
+  vi.spyOn(Math, 'random').mockReturnValue(0);
 
   const engine = Object.assign(new EventEmitter(), {
     serverUrl: 'wss://eu.test',
@@ -63,7 +102,6 @@ function setup(given: Partial<ServerList> = {}) {
     isBroken: false,
     relayOnly: undefined as RTCIceServer | undefined,
     onLineLoss: undefined as RTCEngine['onLineLoss'],
-    onServerStops: undefined as RTCEngine['onServerStops'],
     onPing: undefined as RTCEngine['onPing'],
     usesTcp: async () => net.tcp,
     /** late pings come in runs of three */
@@ -71,15 +109,36 @@ function setup(given: Partial<ServerList> = {}) {
       const late = net.late && Math.floor(number / 3) % Math.round(1 / net.late) === 0;
       if (net.answers) setTimeout(() => engine.onPing?.(number), late ? 400 : 60);
     }),
-    changeWay: vi.fn((relay?: RTCIceServer) => {
+    transportsWork: true,
+    /** ms since sound came, as the browser says it */
+    heardMs: async (): Promise<number | undefined> => net.silentMs,
+    chooser: undefined as RTCEngine['chooser'],
+    /** the browser stays on the old way for some seconds */
+    changeWay: vi.fn(async (relay?: RTCIceServer): Promise<boolean | undefined> => {
       engine.relayOnly = relay;
-      engine.emit(EngineEvent.Resuming, true);
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+      return true;
     }),
-    carryTo: vi.fn(async (url: string, relay?: RTCIceServer) => {
+    carryTo: vi.fn(),
+    /** what the engine does, without the connection */
+    attempt: async (full: boolean) => {
+      engine.isBroken = true;
+      const choice = await engine.chooser!.choose(full);
+      if (!choice) return choice;
+      const { url } = choice.socket;
+      if (url === engine.serverUrl) engine.changeWay(choice.relay);
+      else engine.carryTo(url, choice.relay);
       engine.serverUrl = url;
-      engine.relayOnly = relay;
-      engine.emit(EngineEvent.Restarting);
-      engine.emit(EngineEvent.Restarted);
+      engine.relayOnly = choice.relay;
+      return choice;
+    },
+    works: () => {
+      engine.isBroken = false;
+      engine.emit(EngineEvent.Resumed);
+    },
+    move: vi.fn(() => {
+      engine.emit(EngineEvent.Resuming, true);
+      engine.attempt(false).then(engine.works);
     }),
   });
   const decisions: any[] = [];
@@ -102,7 +161,7 @@ function setup(given: Partial<ServerList> = {}) {
     }
   };
   const events = () => decisions.map((d) => d.event);
-  return { world, tcp, net, looks, turns, engine, keeper, call, decisions, events, answers };
+  return { world, refused, tcp, net, looks, turns, engine, keeper, call, decisions, events };
 }
 
 /** the round after the first connection, everything is clean */
@@ -153,7 +212,7 @@ describe('RouteKeeper', () => {
       s.world[way] = 0.1;
     }
     s.world['us|'] = 0;
-    await s.call(25, 0.1);
+    await s.call(17.5, 0.1);
     expect(s.looks.map((l) => l.ways)).toEqual([
       ['eu|', 'us|turn:cf.test:3478', 'ap|', 'ap|turn:cf.test:3478'],
       ['eu|', 'eu|turn:cf.test:3478', 'us|'],
@@ -182,6 +241,45 @@ describe('RouteKeeper', () => {
     s.keeper.stop();
     await vi.advanceTimersByTimeAsync(40 * 60_000);
     expect(s.turns).toHaveLength(length);
+  });
+
+  it('takes a refused measurement for none: the numbers from before stay', async () => {
+    const s = setup();
+    s.world['us|'] = s.world['us|turn:cf.test:3478'] = 0.04;
+    s.engine.emit(EngineEvent.Connected);
+    await s.call(50, 0);
+    s.refused.add('ap|').add('us|');
+    await vi.advanceTimersByTimeAsync(31 * 60_000);
+    expect(s.events()).toEqual(['round', 'round']);
+    s.refused.clear();
+    await s.call(30, 0.03);
+    expect(s.looks[0].ways.slice(0, 2)).toEqual(['eu|', 'eu|turn:cf.test:3478']);
+    expect(s.looks[0].ways).toContain('ap|'); // still known as clean
+    expect(s.looks[0].ways).not.toContain('us|');
+  });
+
+  it('does not leave because its own server had no room for the measurement', async () => {
+    const s = await connected();
+    s.world['eu|'] = 0.03;
+    s.refused.add('eu|');
+    await s.call(35, 0.03);
+    expect(s.looks).toHaveLength(1);
+    expect(s.events()).toEqual(['stay']);
+    expect(s.engine.move).not.toHaveBeenCalled();
+    s.refused.clear();
+    await s.call(65, 0.03); // the next look can compare
+    expect(s.events()).toContain('better way');
+  });
+
+  it('spreads the rounds of those who came to a server together', async () => {
+    const s = await connected();
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    s.engine.serverUrl = 'wss://us.test';
+    s.engine.emit(EngineEvent.Resumed);
+    await vi.advanceTimersByTimeAsync(14_900);
+    expect(s.turns).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(s.turns).toHaveLength(1);
   });
 
   it('does nothing while the own line is clean', async () => {
@@ -240,7 +338,7 @@ describe('RouteKeeper', () => {
     await s.call(15, 0.05);
     expect(s.engine.changeWay).toHaveBeenLastCalledWith(cloudflare);
     s.world['eu|'] = 0;
-    await s.call(25, 0.08); // measured clean, but not for the call
+    await s.call(17.5, 0.08); // measured clean, but not for the call
     expect(s.events()).toEqual(['better way', 'worse than measured', 'better way']);
     expect(s.looks[1].ways).toEqual(['eu|turn:cf.test:3478', 'us|', 'us|turn:cf.test:3478', 'ap|']);
     expect(s.engine.carryTo).toHaveBeenCalledWith('wss://us.test', undefined);
@@ -253,6 +351,27 @@ describe('RouteKeeper', () => {
     expect(s.engine.changeWay).toHaveBeenCalledTimes(1);
     await s.call(5, 0.1);
     await s.call(60, 0);
+    expect(s.events()).toEqual(['better way']);
+  });
+
+  it('leaves alone a way that does not work, for an hour', async () => {
+    const s = await connected();
+    s.world['eu|'] = 0.1;
+    s.engine.changeWay.mockResolvedValue(false); // the engine is back on the old one
+    await s.call(17.5, 0.1);
+    expect(s.engine.changeWay.mock.calls).toEqual([[cloudflare]]);
+    expect(s.events()).toEqual(['better way', 'worse than measured', 'better way']);
+    expect(s.decisions[1]).toMatchObject({ relay: cloudflare.urls, loss: 100 });
+    await s.call(2.5, 0);
+    expect(s.engine.serverUrl).toBe('wss://us.test');
+  });
+
+  it('does not blame the new way when the connection breaks during the change', async () => {
+    const s = await connected();
+    s.world['eu|'] = 0.1;
+    s.engine.changeWay.mockResolvedValue(undefined);
+    await s.call(7.5, 0.1);
+    await s.call(20, 0);
     expect(s.events()).toEqual(['better way']);
   });
 
@@ -296,30 +415,212 @@ describe('RouteKeeper', () => {
     expect(s.looks).toHaveLength(1);
   });
 
-  it('goes to another server that answers when its own is dead, then measures', async () => {
-    const s = setup();
-    s.world['us|'] = s.world['us|turn:cf.test:3478'] = 0.04;
-    s.engine.emit(EngineEvent.Connected);
-    await s.call(20, 0);
-    s.answers.delete('wss://eu.test');
-    s.turns.length = 0;
-    s.engine.isBroken = true;
-    s.engine.emit(EngineEvent.Resuming, false);
-    await vi.advanceTimersByTimeAsync(1100);
-    expect(s.engine.carryTo).toHaveBeenCalledWith('wss://ap.test'); // us lost 4 % before
-    s.engine.isBroken = false;
-    await vi.advanceTimersByTimeAsync(16_000);
-    expect(s.looks).toHaveLength(0);
-    expect(s.turns[0].ways[0]).toBe('ap|'); // a new round
-    expect(s.turns).toHaveLength(4);
-  });
+  describe('where a connection goes', () => {
+    /** the connection has broken */
+    async function broken(given?: Partial<ServerList>) {
+      const s = await connected(given);
+      sockets.length = 0;
+      s.engine.transportsWork = false;
+      s.engine.emit(EngineEvent.Resuming, false);
+      return s;
+    }
+    const open = () => sockets.filter((x) => x.state !== 'closed').map((x) => x.url);
+    const failure = new Error('no sound');
 
-  it('stays when its connection broke and the server answers', async () => {
-    const s = await connected();
-    s.engine.isBroken = true;
-    s.engine.emit(EngineEvent.Resuming, false);
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(s.engine.carryTo).not.toHaveBeenCalled();
+    it('asks all servers at once, joins the first that is ready and closes the others when it works', async () => {
+      const s = setup();
+      answers.set('wss://eu.test', 'silent');
+      const attempt = s.engine.attempt(true);
+      expect(sockets).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(50);
+      expect((await attempt)?.socket.url).toBe('wss://us.test');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(open()).toHaveLength(3);
+      s.engine.isBroken = false;
+      s.engine.emit(EngineEvent.Connected);
+      expect(open()).toEqual(['wss://us.test']); // it is the signal connection now
+    });
+
+    it('goes to another server that answers when its own is dead, then measures', async () => {
+      const s = setup();
+      s.world['us|'] = s.world['us|turn:cf.test:3478'] = 0.04;
+      s.engine.emit(EngineEvent.Connected);
+      await s.call(50, 0);
+      answers.set('wss://eu.test', 'silent');
+      s.turns.length = 0;
+      s.engine.emit(EngineEvent.Resuming, false);
+      const attempt = s.engine.attempt(false);
+      await vi.advanceTimersByTimeAsync(100); // nobody waits for the dead one
+      expect((await attempt)?.socket.url).toBe('wss://ap.test'); // us lost 4 % before
+      expect(s.events()).toContain('another server');
+      s.engine.works();
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(s.looks).toHaveLength(0);
+      expect(s.turns[0].ways[0]).toBe('ap|'); // a new round
+      expect(s.turns).toHaveLength(4);
+    });
+
+    it('stays when its connection broke and the server answers, but not on the relay that broke', async () => {
+      const s = await broken();
+      s.engine.relayOnly = cloudflare;
+      const attempt = s.engine.attempt(false);
+      await vi.advanceTimersByTimeAsync(50);
+      expect((await attempt)?.socket.url).toBe('wss://eu.test');
+      expect(s.engine.relayOnly).toBeUndefined();
+    });
+
+    it('resumes again on the only server when just the signal connection broke', async () => {
+      const s = await broken({ urls: ['wss://eu.test'] });
+      const first = s.engine.attempt(false);
+      await vi.advanceTimersByTimeAsync(50);
+      await first;
+      const severed = new SignalReconnectError('severed');
+      expect(s.keeper.failed(severed, false)).toEqual({ full: false, now: false });
+      const second = s.engine.attempt(false);
+      await vi.advanceTimersByTimeAsync(50);
+      await second;
+      expect(s.keeper.failed(failure, false)).toEqual({ full: true, now: true });
+    });
+
+    it('asks only its own server while sound still comes, for 5 s', async () => {
+      const s = await broken();
+      s.engine.transportsWork = true;
+      s.net.silentMs = 20;
+      answers.set('wss://eu.test', 'silent');
+      const attempt = s.engine.attempt(false);
+      await vi.advanceTimersByTimeAsync(4900);
+      expect(sockets.map((x) => x.url)).toEqual(['wss://eu.test']);
+      await vi.advanceTimersByTimeAsync(200);
+      expect((await attempt)?.socket.url).toBe('wss://us.test');
+    });
+
+    it('stays on its own server while sound still comes, and leaves it when it does not take us', async () => {
+      const s = await broken();
+      s.net.silentMs = 20;
+      const attempt = s.engine.attempt(false);
+      await vi.advanceTimersByTimeAsync(50);
+      const choice = await attempt;
+      expect(choice?.socket.url).toBe('wss://eu.test');
+      expect(choice?.timeoutMs).toBe(5000); // there are others
+      expect(sockets).toHaveLength(1);
+      expect(s.keeper.failed(failure, false)).toEqual({ full: false, now: true });
+      const second = s.engine.attempt(false);
+      await vi.advanceTimersByTimeAsync(50);
+      expect((await second)?.socket.url).toBe('wss://us.test');
+    });
+
+    it('asks all servers as soon as the sound stops too', async () => {
+      const s = await broken();
+      s.net.silentMs = 20;
+      answers.set('wss://eu.test', 'silent');
+      const attempt = s.engine.attempt(false);
+      await vi.advanceTimersByTimeAsync(700);
+      expect(sockets).toHaveLength(1);
+      s.net.silentMs = 1600;
+      await vi.advanceTimersByTimeAsync(400);
+      expect((await attempt)?.socket.url).toBe('wss://us.test');
+    });
+
+    it('asks all servers when the browser does not say whether sound comes', async () => {
+      const s = await broken();
+      s.net.silentMs = undefined;
+      const attempt = s.engine.attempt(false);
+      await vi.advanceTimersByTimeAsync(50);
+      await attempt;
+      expect(sockets).toHaveLength(3);
+    });
+
+    it('keeps the relay when only the signal connection broke', async () => {
+      const s = await broken();
+      s.engine.relayOnly = cloudflare;
+      s.engine.transportsWork = true;
+      const attempt = s.engine.attempt(false);
+      await vi.advanceTimersByTimeAsync(50);
+      expect((await attempt)?.relay).toEqual(cloudflare);
+    });
+
+    it('takes the session to the next server at once when one opens but brings no sound', async () => {
+      const s = await broken();
+      const first = s.engine.attempt(false);
+      await vi.advanceTimersByTimeAsync(50);
+      expect((await first)?.timeoutMs).toBe(5000);
+      expect(s.keeper.failed(failure, false)).toEqual({ full: false, now: true });
+      const second = await s.engine.attempt(false); // open already
+      expect(second?.socket.url).toBe('wss://us.test');
+      expect(s.keeper.failed(failure, false)).toEqual({ full: false, now: true });
+      const third = await s.engine.attempt(false);
+      expect(third?.socket.url).toBe('wss://ap.test');
+      expect(third?.timeoutMs).toBe(15_000); // nobody else is left
+      // now a new session, on any server
+      expect(s.keeper.failed(failure, false)).toEqual({ full: true, now: true });
+      const again = s.engine.attempt(true);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(await again).toBeDefined();
+      // and after a round of these the usual pauses
+      expect(s.keeper.failed(failure, true)).toEqual({ full: true, now: true });
+      await s.engine.attempt(true);
+      expect(s.keeper.failed(failure, true)).toEqual({ full: true, now: true });
+      await s.engine.attempt(true);
+      expect(s.keeper.failed(failure, true)).toEqual({ full: true, now: false });
+    });
+
+    it('waits when nobody answers, and asks anew when the network is back', async () => {
+      const s = await broken();
+      for (const url of ['wss://eu.test', 'wss://us.test', 'wss://ap.test']) {
+        answers.set(url, 'silent');
+      }
+      const first = s.engine.attempt(false);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(await first).toBeUndefined();
+      expect(open()).toEqual([]);
+      expect(s.keeper.failed(failure, false)).toEqual({ full: false, now: false });
+      const second = s.engine.attempt(false);
+      await vi.advanceTimersByTimeAsync(1500);
+      answers.clear();
+      s.keeper.online();
+      await vi.advanceTimersByTimeAsync(50);
+      expect((await second)?.socket.url).toBe('wss://eu.test');
+    });
+
+    it('leaves a server that stops, which works until another one is ready', async () => {
+      const s = await connected();
+      for (const url of ['wss://eu.test', 'wss://us.test', 'wss://ap.test']) {
+        answers.set(url, 'refuses');
+      }
+      s.keeper.serverStops();
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(s.engine.move).not.toHaveBeenCalled();
+      expect(s.engine.isBroken).toBe(false);
+      answers.set('wss://ap.test', 'ready');
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(s.engine.serverUrl).toBe('wss://ap.test');
+      expect(s.decisions[0]).toMatchObject({ event: 'another server', why: 'the server stops' });
+    });
+
+    it('comes back to the only server there is after it has stopped', async () => {
+      const s = await connected({ urls: ['wss://eu.test'] });
+      answers.set('wss://eu.test', 'refuses');
+      s.keeper.serverStops();
+      await vi.advanceTimersByTimeAsync(2000);
+      s.engine.emit(EngineEvent.Resuming, false);
+      const first = s.engine.attempt(false);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(await first).toBeUndefined();
+      answers.clear();
+      const second = s.engine.attempt(false);
+      await vi.advanceTimersByTimeAsync(50);
+      expect((await second)?.socket.url).toBe('wss://eu.test');
+    });
+
+    it('stays where it is when the better way does not open', async () => {
+      const s = await connected();
+      answers.set('wss://us.test', 'silent');
+      s.keeper.moveTo({ url: 'wss://us.test' });
+      await vi.advanceTimersByTimeAsync(5100);
+      expect(s.engine.move).not.toHaveBeenCalled();
+      expect(s.events()).toEqual(['worse than measured']);
+      expect(open()).toEqual([]);
+    });
   });
 
   describe('over TCP', () => {
@@ -383,9 +684,11 @@ describe('RouteKeeper', () => {
     it('does not count what comes late while the connection changes', async () => {
       const s = await onTcp(0);
       s.net.answers = false;
+      s.engine.isBroken = true;
       s.engine.emit(EngineEvent.Resuming, true);
       await s.call(7.5, 0);
       s.net.answers = true;
+      s.engine.works();
       await s.call(60, 0);
       expect(s.looks).toHaveLength(0);
     });
@@ -397,10 +700,9 @@ describe('RouteKeeper', () => {
       s.engine.emit(EngineEvent.Connected);
       await s.call(42.5, 0);
       expect(s.engine.changeWay).not.toHaveBeenCalled();
-      s.engine.changeWay.mockImplementationOnce((relay) => {
+      s.engine.changeWay.mockImplementationOnce(async () => {
         s.net.tcp = false;
-        s.engine.relayOnly = relay;
-        s.engine.emit(EngineEvent.Resuming, true);
+        return true;
       });
       await s.call(60, 0);
       expect(s.engine.changeWay).toHaveBeenCalledTimes(1);

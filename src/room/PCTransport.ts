@@ -289,10 +289,12 @@ export type IceSession = {
   localUfrag?: string;
   /** `usernameFragment` of the selected pair's local candidate, where the stats report it */
   pairUfrag?: string;
+  /** MESH: there is a selected pair, but this browser does not say of which generation */
+  unnamed?: boolean;
 };
 
 /** What ended `PCTransport.waitForNewIceSession` */
-export type IceReconnectSignal = 'transition' | 'new-pair' | 'timeout';
+export type IceReconnectSignal = 'transition' | 'new-pair' | 'timeout' | 'unknown';
 
 export interface PCTransportOptions {
   singlePeerConnection?: boolean;
@@ -649,6 +651,22 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
       }
     }
     return true;
+  }
+
+  /**
+   * MESH: takes back an offer that has no answer yet. The session goes to another server, and the answer would
+   * come from the one before. The ICE restart offers all of it again; on top of this offer it would fail.
+   */
+  async withdrawOffer() {
+    const unlock = await this.offerLock.lock();
+    try {
+      if (this._pc?.signalingState !== 'have-local-offer') return;
+      this.log.info('taking back an offer without an answer', { offerId: this.latestOfferId });
+      this.latestOfferId += 1; // its answer is an old one now
+      await this._pc.setLocalDescription({ type: 'rollback' });
+    } finally {
+      unlock();
+    }
   }
 
   /** MESH: waits until an offer that is under way has its answer, at most `timeout` ms */
@@ -1040,18 +1058,20 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
     if (pair?.state !== 'succeeded') {
       return { localUfrag };
     }
-    return { localUfrag, pairUfrag: stats?.get(pair.localCandidateId)?.usernameFragment };
+    const pairUfrag = stats?.get(pair.localCandidateId)?.usernameFragment;
+    return { localUfrag, pairUfrag, ...(pairUfrag ? {} : { unnamed: true }) };
   }
 
   /**
    * Resolves once the transport is connected over a candidate pair of an ICE restart made since
    * `before`, or after `timeout` ms. `transition` and `new-pair` only tell whether the connection
    * state left `connected` on the way; a state change alone proves nothing, the old pair can
-   * drop and recover.
+   * drop and recover. MESH: `unknown` instead of `timeout` where the browser cannot tell.
    */
   async waitForNewIceSession(before: IceSession, timeout: number): Promise<IceReconnectSignal> {
     const deadline = Date.now() + timeout;
     let left = !this.isConnected();
+    let unnamed = false;
     // a state change re-checks at once instead of at the next poll
     let stateChanged = new Future<void, never>();
     const onStateChanged = () => {
@@ -1069,13 +1089,14 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
           if (now.localUfrag !== before.localUfrag && now.pairUfrag === now.localUfrag) {
             return left ? 'transition' : 'new-pair';
           }
+          unnamed = !!now.unnamed;
         }
         await Promise.race([
           sleep(Math.min(iceSessionPollInterval, deadline - Date.now())),
           stateChanged.promise,
         ]);
       }
-      return 'timeout';
+      return unnamed ? 'unknown' : 'timeout';
     } finally {
       this.off(PCEvents.StateChanged, onStateChanged);
     }

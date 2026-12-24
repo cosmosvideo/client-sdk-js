@@ -1,8 +1,10 @@
 import {
+  AddTrackRequest,
   DataPacket,
   DataPacket_Kind,
   JoinResponse,
   ConnectionQuality as ProtoConnectionQuality,
+  TrackInfo,
   UserPacket,
 } from '@livekit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1219,6 +1221,62 @@ describe('RTCEngine', () => {
     });
   });
 
+  describe('tracks that are being published while the session moves', () => {
+    function setup() {
+      const engine = new RTCEngine(roomOptionDefaults);
+      const internals = engine as any;
+      const added: string[] = [];
+      engine.chooser = {} as any;
+      internals.url = internals.toldServer = 'wss://eu.test';
+      engine.client = {
+        holdsRequests: false,
+        sendAddTrack: (req: AddTrackRequest) => added.push(req.cid),
+      } as any;
+      const add = (cid: string) => {
+        engine.addTrack(new AddTrackRequest({ cid })).catch(() => {});
+      };
+      const accept = async (cid: string) => {
+        internals.pendingTrackResolvers[cid].resolve(new TrackInfo({ sid: `TR_${cid}` }));
+        await Promise.resolve();
+      };
+      const moved = (url: string): string[] => {
+        internals.url = url;
+        return internals.tellAnnounced().map((t: any) => `${t.cid} ${t.track.sid}`);
+      };
+      return { engine, added, add, accept, moved };
+    }
+
+    it('tells the new server of a track the old one accepted, once', async () => {
+      const { engine, added, add, accept, moved } = setup();
+      add('screen');
+      add('camera');
+      await accept('screen');
+      await accept('camera');
+      engine.trackPublished('TR_camera'); // the publication tells of it
+      expect(moved('wss://eu.test')).toEqual([]); // it knows
+      expect(moved('wss://us.test')).toEqual(['screen TR_screen']);
+      expect(moved('wss://us.test')).toEqual([]);
+      expect(added).toEqual(['screen', 'camera']);
+    });
+
+    it('asks again when the old server has not answered, but not for what waits in the queue', () => {
+      const { engine, added, add, moved } = setup();
+      add('screen');
+      (engine.client as any).holdsRequests = true;
+      add('camera');
+      expect(moved('wss://us.test')).toEqual([]);
+      expect(added).toEqual(['screen', 'camera', 'screen']);
+    });
+
+    it('forgets a track that is not published any more', () => {
+      const { engine, added, add, moved } = setup();
+      add('screen');
+      engine.removeTrack({ track: { id: 'screen' } } as any);
+      moved('wss://us.test');
+      expect(added).toEqual(['screen']);
+    });
+  });
+
   describe('verifyTransport stuck-connecting bound', () => {
     interface VerifyInternals {
       pcManager: unknown;
@@ -1777,12 +1835,69 @@ describe('RTCEngine.waitForPCReconnected', () => {
     expect(pcManager.ensurePCTransportConnection).toHaveBeenCalledTimes(1);
   });
 
+  it('takes a session to another server only when the connection is really there', async () => {
+    const { internals, pcManager } = primeEngine();
+    pcManager.waitForIceRestart.mockResolvedValue({ publisher: 'timeout' });
+    const wait = internals.waitForPCReconnected as (...args: unknown[]) => Promise<void>;
+    await expect(wait.call(internals, {}, new AbortController(), true)).rejects.toThrow();
+    await expect(wait.call(internals, {}, new AbortController(), false)).resolves.toBeUndefined();
+  });
+
   it('waits for ICE restart evidence on a resume, then for the transports', async () => {
     const { internals, pcManager } = primeEngine();
     const sessions = { publisher: { localUfrag: 'a' }, subscriber: {} };
     await internals.waitForPCReconnected(sessions);
     expect(pcManager.waitForIceRestart).toHaveBeenCalledWith(sessions, 3000);
     expect(pcManager.ensurePCTransportConnection).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('RTCEngine: another way to the same server', () => {
+  const relay = { urls: 'turn:cf.test:3478' };
+
+  /** each ICE restart ends as given, one that is not given never ends */
+  const changing = (...ends: string[]) => {
+    const engine = new RTCEngine(roomOptionDefaults) as any;
+    const over: (RTCIceServer[] | undefined)[] = [];
+    Object.assign(engine, {
+      _isClosed: false,
+      latestIceServers: { iceServers: [{ urls: ['turn:own.test'] }] },
+      pcManager: {
+        publisher: { waitForAnswer: async () => {} },
+        currentState: PCTransportState.CONNECTED,
+        getIceSessions: async () => ({}),
+        updateConfiguration: (c: RTCConfiguration) => over.push(c.iceServers),
+        triggerIceRestart: async () => {},
+        waitForIceRestart: () =>
+          ends.length ? Promise.resolve({ publisher: ends.shift() }) : new Promise(() => {}),
+      },
+    });
+    return { engine, over };
+  };
+
+  it('stays on the way that works', async () => {
+    const { engine, over } = changing('new-pair');
+    expect(await engine.changeWay(relay)).toBe(true);
+    expect(over).toEqual([[relay]]);
+    expect(engine.relayOnly).toBe(relay);
+  });
+
+  it('takes the old way again when the new one does not work', async () => {
+    const { engine, over } = changing('timeout', 'new-pair');
+    expect(await engine.changeWay(relay)).toBe(false);
+    expect(over).toEqual([[relay], [{ urls: ['turn:own.test'] }]]);
+    expect(engine.relayOnly).toBe(undefined);
+  });
+
+  it('leaves it to the resume when the connection breaks meanwhile, from the way that worked', async () => {
+    const { engine, over } = changing();
+    const change = engine.changeWay(relay);
+    await vi.waitFor(() => expect(over).toHaveLength(1));
+    engine.resumeConnection = vi.fn(async () => {});
+    await engine.attemptReconnect();
+    expect(await change).toBe(undefined);
+    expect(over).toHaveLength(1);
+    expect(engine.relayOnly).toBe(undefined);
   });
 });
 

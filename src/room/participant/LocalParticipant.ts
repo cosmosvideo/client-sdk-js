@@ -1426,6 +1426,7 @@ export class LocalParticipant extends Participant {
 
     prepared?.commit();
     this.addTrackPublication(publication);
+    engine.trackPublished(ti.sid); // MESH
     if (
       isLocalAudioTrack(track) &&
       ti.audioFeatures.includes(AudioTrackFeature.TF_PRECONNECT_BUFFER)
