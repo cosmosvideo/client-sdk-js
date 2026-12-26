@@ -193,6 +193,7 @@ export {
 } from './room/data-track/packet/extensions';
 export { type DataChannelKind } from './room/RTCEngine';
 export type { CoreRoomOptions } from './options';
+export type { OwnPermissions } from './api/permissions';
 export type {
   ConfigurableExtension,
   ConfiguredExtension,

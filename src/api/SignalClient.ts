@@ -76,6 +76,7 @@ import {
   createSignalMachine,
 } from './SignalClientStateMachine';
 import { type WebSocketConnection, WebSocketStream } from './WebSocketStream';
+import { type OwnPermissions, PermissionsQuestions } from './permissions';
 import {
   createRtcUrl,
   createValidateUrl,
@@ -338,6 +339,8 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
   private pingIntervalDuration: number | undefined;
 
   private pingInterval: ReturnType<typeof setInterval> | undefined;
+
+  private permissions = new PermissionsQuestions(); // MESH
 
   private closingLock: Mutex;
 
@@ -800,8 +803,19 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
     });
   }
 
+  /** MESH: null when the server lets everybody hear everybody. */
+  async getOwnPermissions(): Promise<OwnPermissions | null> {
+    return this.permissions.ask(this.sendText);
+  }
+
+  private sendText = async (text: string) => {
+    if (!this.streamWriter) throw new Error('there is no connection to the server');
+    await this.streamWriter.write(text);
+  };
+
   async startReadingLoop(signalReader: ReadableStreamDefaultReader<string | ArrayBuffer>) {
     const attemptId = this.attemptId;
+    this.permissions.askAgain(this.sendText); // MESH
     while (true) {
       if (this.signalLatency) {
         await sleep(this.signalLatency);
@@ -810,6 +824,9 @@ export class SignalClient extends (EventEmitter as new () => TypedEmitter<Signal
         const { done, value } = await signalReader.read();
         if (done) {
           break;
+        }
+        if (typeof value === 'string' && this.permissions.take(value)) {
+          continue; // MESH
         }
         const resp = parseSignalResponse(value);
         if (attemptId !== this.attemptId && resp.message?.case === 'leave') {

@@ -104,6 +104,14 @@ describe('HeldSocket', () => {
     expect(ws.sent.slice(2)).toEqual(['ping']);
   });
 
+  it('gives an answer about the permissions to who has joined', async () => {
+    const { socket, ws } = await ready();
+    const reader = socket.join(new Uint8Array([1])).readable.getReader();
+    ws.says('pong');
+    ws.says('{"permissions":null}');
+    expect((await reader.read()).value).toBe('{"permissions":null}');
+  });
+
   it('is closed when nothing comes for 3 s, but not because the computer slept', async () => {
     const { socket, ws } = await ready();
     for (let i = 0; i < 10; i++) {

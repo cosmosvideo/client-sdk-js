@@ -110,6 +110,8 @@ export class HeldSocket {
         this.tickedAt = this.readyAt;
         this.pinging = CriticalTimers.setInterval(() => this.ping(), pingEveryMs);
         this.onChange();
+      } else if (value !== 'pong') {
+        this.signal.enqueue(value); // an answer to a question of the client, see permissions.ts
       }
     }
     this.signal.close();

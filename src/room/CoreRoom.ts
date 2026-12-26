@@ -30,6 +30,7 @@ import {
 import { EventEmitter } from 'events';
 import { decodeJwt } from 'jose';
 import type TypedEmitter from 'typed-emitter';
+import type { OwnPermissions } from '../api/permissions';
 import { ensureTrailingSlash } from '../api/utils';
 import { isFrameMetadataSupported } from '../frameMetadata/utils';
 import log, { LoggerNames, getLogger } from '../logger';
@@ -482,6 +483,15 @@ export class CoreRoom extends (EventEmitter as new () => TypedEmitter<RoomEventC
    **/
   get isRecording(): boolean {
     return this.roomInfo?.activeRecording ?? false;
+  }
+
+  /**
+   * MESH: asks the server for the permissions of this participant: who may receive its tracks, and whose tracks it
+   * may receive. Null when the server lets everybody hear everybody. Fails without a connection, and when no
+   * answer comes within 5 seconds.
+   */
+  getOwnPermissions(): Promise<OwnPermissions | null> {
+    return this.engine.client.getOwnPermissions();
   }
 
   /**
